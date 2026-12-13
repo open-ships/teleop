@@ -825,11 +825,19 @@ func (authority *Authority) recordActuatorError(
 	causes []teleop.EventID,
 	err error,
 ) error {
-	kind := EvidenceFailure
-	classified := classifyActuatorError(ctx, err)
-	if errors.Is(classified, ErrActuatorTimeout) {
-		kind = EvidenceTimeout
+	// Adapter-specific error methods are only used inside the bounded
+	// callback. Internal validation can still return wrapped timeout errors.
+	timedOut := ctx.Err() == context.DeadlineExceeded
+	if failure, ok := err.(*callbackFailure); ok {
+		timedOut = timedOut || failure.timedOut
+	} else {
+		timedOut = timedOut || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrActuatorTimeout)
 	}
+	kind, category := EvidenceFailure, ErrActuatorUncertain
+	if timedOut {
+		kind, category = EvidenceTimeout, ErrActuatorTimeout
+	}
+	classified := errors.Join(category, err)
 	safeCtx, cancelSafe := authority.safetyContext(ctx)
 	defer cancelSafe()
 	_, recordErr := authority.commit(safeCtx, EvidenceRecord{
@@ -842,7 +850,7 @@ func (authority *Authority) recordActuatorError(
 		Actuator:        actuatorCommandPointer(command),
 		Error:           errorText(classified),
 	})
-	return recordErr
+	return errors.Join(classified, recordErr)
 }
 
 func (authority *Authority) recordDecision(
@@ -984,7 +992,7 @@ func encodeCommand(command Command) (encoded EncodedCommand, err error) {
 			err = errors.Join(
 				ErrInvalidAuthority,
 				teleop.ErrCallbackPanic,
-				fmt.Errorf("encode command %q payload panic: %v", command.Name, recovered),
+				fmt.Errorf("encode command %q payload panic", command.Name),
 			)
 		}
 	}()
@@ -998,7 +1006,7 @@ func encodeCommand(command Command) (encoded EncodedCommand, err error) {
 	if command.Payload != nil {
 		encoded, err := json.Marshal(command.Payload)
 		if err != nil {
-			return EncodedCommand{}, fmt.Errorf("encode command %q: %w", command.Name, err)
+			return EncodedCommand{}, &callbackFailure{detail: fmt.Sprintf("encode command %q payload failed", command.Name), cause: err}
 		}
 		if !utf8.Valid(encoded) {
 			return EncodedCommand{}, fmt.Errorf("%w: invalid UTF-8 in command payload", ErrInvalidAuthority)
@@ -1066,14 +1074,6 @@ func decisionReason(decision Decision) string {
 	return string(encoded)
 }
 
-func classifyActuatorError(ctx context.Context, err error) error {
-	if errors.Is(err, context.DeadlineExceeded) ||
-		(ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
-		return errors.Join(ErrActuatorTimeout, err)
-	}
-	return errors.Join(ErrActuatorUncertain, err)
-}
-
 func validateAcknowledgment(
 	command ActuatorCommand,
 	ack ActuatorAcknowledgment,
@@ -1131,240 +1131,6 @@ func validContext(ctx context.Context) error {
 		return fmt.Errorf("%w: nil context", ErrInvalidAuthority)
 	}
 	return ctx.Err()
-}
-
-func (authority *Authority) currentTime(ctx context.Context) (time.Time, error) {
-	if ctx == nil {
-		return time.Time{}, fmt.Errorf("%w: nil clock context", ErrAuthorityClock)
-	}
-	if err := ctx.Err(); err != nil {
-		return time.Time{}, errors.Join(ErrAuthorityClock, err)
-	}
-	if err := acquireCallbackGateContext(ctx, authority.clockCall); err != nil {
-		return time.Time{}, errors.Join(ErrAuthorityClock, err)
-	}
-	type outcome struct {
-		now time.Time
-		err error
-	}
-	result := make(chan outcome, 1)
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.now = time.Time{}
-				value.err = errors.Join(
-					ErrAuthorityClock,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("clock callback panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(authority.clockCall)
-			result <- value
-		}()
-		value.now = authority.now().UTC()
-		if value.now.IsZero() {
-			value.err = fmt.Errorf("%w: clock returned zero time", ErrAuthorityClock)
-		}
-	}()
-	select {
-	case value := <-result:
-		return value.now, value.err
-	case <-ctx.Done():
-		return time.Time{}, errors.Join(ErrAuthorityClock, ctx.Err())
-	}
-}
-
-func callEvidenceCommit(
-	evidence Evidence,
-	gate chan struct{},
-	ctx context.Context,
-	record EvidenceRecord,
-) (EvidenceID, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if !acquireCallbackGate(gate) {
-		return "", fmt.Errorf(
-			"%w: prior evidence callback is still outstanding",
-			ErrEvidence,
-		)
-	}
-	type outcome struct {
-		id  EvidenceID
-		err error
-	}
-	result := make(chan outcome, 1)
-	// The buffered handoff lets Authority honor ctx even if a defective adapter
-	// ignores it. The gate bounds a stranded worker to one; later evidence calls
-	// fail immediately so a safety fallback can continue without another leak.
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.id = ""
-				value.err = errors.Join(
-					ErrEvidence,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("evidence adapter panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(gate)
-			result <- value
-		}()
-		value.id, value.err = evidence.Commit(ctx, record.Clone())
-	}()
-	select {
-	case value := <-result:
-		return value.id, value.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-func callActuatorSend(
-	actuator Actuator,
-	gate chan struct{},
-	ctx context.Context,
-	command ActuatorCommand,
-) (ActuatorReceipt, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !acquireCallbackGate(gate) {
-		return nil, fmt.Errorf(
-			"%w: prior actuator send is still outstanding",
-			ErrActuatorUncertain,
-		)
-	}
-	type outcome struct {
-		receipt ActuatorReceipt
-		err     error
-	}
-	result := make(chan outcome, 1)
-	// Requested and fallback sends use separate one-worker gates: one uncertain
-	// live send cannot suppress its newer safe fallback, while repeated failures
-	// cannot grow an unbounded set of abandoned workers.
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.receipt = nil
-				value.err = errors.Join(
-					ErrActuatorUncertain,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("actuator send panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(gate)
-			result <- value
-		}()
-		value.receipt, value.err = actuator.Send(ctx, command.Clone())
-	}()
-	select {
-	case value := <-result:
-		return value.receipt, value.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func callActuatorAwait(
-	receipt ActuatorReceipt,
-	gate chan struct{},
-	ctx context.Context,
-) (ActuatorAcknowledgment, error) {
-	if err := ctx.Err(); err != nil {
-		return ActuatorAcknowledgment{}, err
-	}
-	if !acquireCallbackGate(gate) {
-		return ActuatorAcknowledgment{}, fmt.Errorf(
-			"%w: prior actuator receipt wait is still outstanding",
-			ErrActuatorUncertain,
-		)
-	}
-	type outcome struct {
-		ack ActuatorAcknowledgment
-		err error
-	}
-	result := make(chan outcome, 1)
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.ack = ActuatorAcknowledgment{}
-				value.err = errors.Join(
-					ErrActuatorUncertain,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("actuator receipt panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(gate)
-			result <- value
-		}()
-		value.ack, value.err = receipt.Await(ctx)
-	}()
-	select {
-	case value := <-result:
-		return value.ack, value.err
-	case <-ctx.Done():
-		return ActuatorAcknowledgment{}, ctx.Err()
-	}
-}
-
-func newCallbackGate() chan struct{} {
-	gate := make(chan struct{}, 1)
-	gate <- struct{}{}
-	return gate
-}
-
-func acquireCallbackGate(gate chan struct{}) bool {
-	select {
-	case <-gate:
-		return true
-	default:
-		return false
-	}
-}
-
-func acquireCallbackGateContext(ctx context.Context, gate chan struct{}) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-gate:
-		return nil
-	}
-}
-
-func releaseCallbackGate(gate chan struct{}) { gate <- struct{}{} }
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return safeErrorText(err)
-}
-
-func boundedFailureDetail(prefix string, err error) string {
-	const maximumRunes = 1024
-	detail := prefix
-	if err != nil {
-		detail += ": " + safeErrorText(err)
-	}
-	runes := []rune(detail)
-	if len(runes) <= maximumRunes {
-		return detail
-	}
-	return string(runes[:maximumRunes-1]) + "…"
-}
-
-func safeErrorText(err error) (result string) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			result = fmt.Sprintf("error text panic: %v", recovered)
-		}
-	}()
-	return err.Error()
 }
 
 // authorityProcessor forwards the complete processor interface without

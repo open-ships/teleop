@@ -190,7 +190,7 @@ func (authority *Authority) executeLocked(
 			causes,
 			err,
 		)
-		return result, errors.Join(intentErr, err, recordErr)
+		return result, errors.Join(intentErr, recordErr)
 	}
 	if !fallback {
 		// The configured clock is also an external callback and may have consumed
@@ -221,7 +221,6 @@ func (authority *Authority) executeLocked(
 		if sendErr == nil {
 			sendErr = fmt.Errorf("%w: actuator returned nil receipt", ErrActuatorUncertain)
 		}
-		classified := classifyActuatorError(ctx, sendErr)
 		recordErr := authority.recordActuatorError(
 			ctx,
 			envelope,
@@ -230,7 +229,7 @@ func (authority *Authority) executeLocked(
 			causes,
 			sendErr,
 		)
-		return result, errors.Join(intentErr, classified, recordErr)
+		return result, errors.Join(intentErr, recordErr)
 	}
 
 	sentRecord := EvidenceRecord{
@@ -285,14 +284,14 @@ func (authority *Authority) executeLocked(
 		cancelSent()
 	}
 	if sentErr != nil && !fallback {
-		recordErr := authority.recordActuatorError(ctx, envelope, intentID, decisionID, causes, sentErr)
-		return result, errors.Join(intentErr, sentErr, recordErr)
+		recordErr := authority.recordActuatorError(ctx, envelope, intentID, decisionID, causes,
+			&callbackFailure{detail: "sent evidence unavailable", cause: sentErr})
+		return result, errors.Join(intentErr, recordErr)
 	}
 	if !fallback {
 		await()
 	}
 	if ackErr != nil {
-		classified := classifyActuatorError(ctx, ackErr)
 		recordErr := authority.recordActuatorError(
 			ctx,
 			envelope,
@@ -301,7 +300,7 @@ func (authority *Authority) executeLocked(
 			causes,
 			ackErr,
 		)
-		return result, errors.Join(intentErr, sentErr, classified, recordErr)
+		return result, errors.Join(intentErr, sentErr, recordErr)
 	}
 	result.Acknowledgment = &ack
 	if ack.Accepted && !ack.AppliedAt.IsZero() {

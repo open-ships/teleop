@@ -214,3 +214,84 @@ func TestMissingActuatorTransitionIsSticky(t *testing.T) {
 		t.Fatalf("evidence error cleared: %v", a.EvidenceError())
 	}
 }
+
+type blockedError struct {
+	release chan struct{}
+	called  atomic.Bool
+}
+
+func (e *blockedError) Error() string {
+	e.called.Store(true)
+	<-e.release
+	return "formatter blocked"
+}
+
+type failedMarshaler struct{ err error }
+
+func (p failedMarshaler) MarshalJSON() ([]byte, error) { return nil, p.err }
+
+func TestFallbackDoesNotFormatExternalFailures(t *testing.T) {
+	for _, stage := range []string{"payload", "policy", "intent", "send", "sent", "await"} {
+		t.Run(stage, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cause := &blockedError{release: make(chan struct{})}
+				defer close(cause.release)
+				req := safety.ApplyRequest{Intent: safety.Command{Name: "test"}}
+				if stage == "payload" {
+					req.Intent.Payload = failedMarshaler{cause}
+				}
+				policy := safety.CommandPolicyFunc(func(ctx context.Context, r safety.PolicyRequest) (safety.PolicyDecision, error) {
+					if stage == "policy" {
+						return safety.PolicyDecision{}, cause
+					}
+					return permitThrough(r.EvaluatedAt.Add(time.Minute)), nil
+				})
+				base := &memoryEvidence{}
+				evidence := safety.EvidenceFunc(func(ctx context.Context, r safety.EvidenceRecord) (safety.EvidenceID, error) {
+					if r.Applied != nil && r.Applied.Name == "test" &&
+						((stage == "intent" && r.Kind == safety.EvidenceIntent) || (stage == "sent" && r.Kind == safety.EvidenceSent)) {
+						return "", cause
+					}
+					return base.Commit(ctx, r)
+				})
+				a := newFakeActuator()
+				actuator := safety.ActuatorFunc(func(ctx context.Context, c safety.ActuatorCommand) (safety.ActuatorReceipt, error) {
+					if !c.Fallback {
+						switch stage {
+						case "send":
+							return nil, cause
+						case "await":
+							return safety.ReceiptFunc(func(context.Context) (safety.ActuatorAcknowledgment, error) {
+								return safety.ActuatorAcknowledgment{}, cause
+							}), nil
+						}
+					}
+					return a.Send(ctx, c)
+				})
+				auth := policyAuthority(t, policy, evidence, actuator)
+				before := len(a.snapshot())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					res, err := auth.Apply(t.Context(), req)
+					if !errors.Is(err, cause) || err.Error() == "" {
+						t.Error("Apply must retain the cause and provide stable diagnostics")
+					}
+					if !res.FallbackAcknowledged && !(res.Fallback && res.Acknowledgment != nil && res.Acknowledgment.Accepted) {
+						t.Error("fallback was not acknowledged")
+					}
+				}()
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("blocked waiting for a diagnostic")
+				}
+				commands := a.snapshot()[before:]
+				if cause.called.Load() || len(commands) == 0 || !commands[len(commands)-1].Fallback {
+					t.Fatal("expected fallback without calling Error")
+				}
+			})
+		})
+	}
+}

@@ -127,12 +127,15 @@ func callCommandPolicy(ctx context.Context, policy CommandPolicy, gate chan stru
 		value := outcome{}
 		defer func() {
 			if panicValue := recover(); panicValue != nil {
-				value.err = fmt.Errorf("%w: command policy: %v", teleop.ErrCallbackPanic, panicValue)
+				value.err = fmt.Errorf("%w: command policy", teleop.ErrCallbackPanic)
 			}
 			releaseCallbackGate(gate)
 			result <- value
 		}()
 		value.decision, value.err = policy.Evaluate(ctx, request.Clone())
+		if value.err != nil {
+			value.err = &callbackFailure{detail: "command policy evaluation failed", cause: value.err}
+		}
 		value.decision = value.decision.Clone()
 	}()
 	select {
