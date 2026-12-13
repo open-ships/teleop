@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/open-ships/teleop/internal/eventorder"
@@ -129,6 +130,7 @@ type Controller struct {
 	sourceCloseOnce sync.Once
 	done            chan struct{}
 	ingest          chan sourceResult
+	admittingInput  atomic.Bool
 	external        chan commandRequest
 	fatal           chan error
 
@@ -411,6 +413,9 @@ func (c *Controller) readLoop() {
 	}()
 	for {
 		observation, err := c.source.Read(c.sourceCtx)
+		// Include the window between capturing receipt time and enqueue.
+		// A timer must see either this flag or the buffered sample.
+		c.admittingInput.Store(true)
 		result := sourceResult{
 			observation: observation,
 			receivedAt:  c.clock.Now(),
@@ -432,6 +437,7 @@ func (c *Controller) readLoop() {
 				return
 			}
 		}
+		c.admittingInput.Store(false)
 		if err != nil {
 			return
 		}
@@ -916,6 +922,21 @@ func (c *Controller) Close() error {
 		return err
 	}
 	return nil
+}
+
+// InputMonotonic returns the time to which a processor may advance gesture
+// recognition during AdvanceContext. While input is pending it stops at the
+// last committed receipt. Watchdogs and safety deadlines must use Monotonic.
+func (c *Controller) InputMonotonic() time.Duration {
+	// Sample time first. Any input received after the pending check will
+	// then be at least this recent. The run loop owns dequeue while advancing.
+	now := c.Monotonic()
+	if c.admittingInput.Load() || len(c.ingest) > 0 {
+		c.stateMu.RLock()
+		now = min(now, c.meta.ReceivedMonotonic)
+		c.stateMu.RUnlock()
+	}
+	return now
 }
 
 func sanitizeState(state State) (State, bool) {

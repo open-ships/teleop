@@ -148,11 +148,21 @@ type Mapper struct {
 // New validates and copies bindings. Invalid bindings panic instead of silently
 // matching a different control.
 func New(bindings ...Binding) *Mapper {
+	mapper, err := NewChecked(bindings...)
+	if err != nil {
+		panic(err)
+	}
+	return mapper
+}
+
+// NewChecked copies and validates bindings, returning the index of an
+// invalid binding in the error. Use it when loading settings at runtime.
+func NewChecked(bindings ...Binding) (*Mapper, error) {
 	copied := slices.Clone(bindings)
 	for index := range copied {
 		copied[index].Controls = canonicalControls(copied[index].Controls)
 		if err := validateBinding(copied[index]); err != nil {
-			panic(err)
+			return nil, fmt.Errorf("binding %d: %w", index, err)
 		}
 	}
 	instance := mapperInstances.Add(1)
@@ -160,7 +170,7 @@ func New(bindings ...Binding) *Mapper {
 		bindings:       copied,
 		fallbackStream: fmt.Sprintf("action/%d", instance),
 		fallbackSeq:    make(map[teleop.SessionID]uint64),
-	}
+	}, nil
 }
 
 func validateBinding(binding Binding) error {
@@ -226,17 +236,16 @@ func (m *Mapper) mapInput(
 	input teleop.Event,
 	processing teleop.ProcessingContext,
 ) []Event {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	values, handled := eventValues(input)
 	if !handled {
 		return nil
 	}
-	source := input.Header()
-	result := make([]Event, 0, len(m.bindings))
-	for _, binding := range m.bindings {
-		if binding.EventKind != "" && input.Kind() != binding.EventKind ||
+	kind := input.Kind()
+	// Collect indices in binding order so only actual matches allocate Event storage.
+	matches := make([]int, 0, 64)
+	for i := range m.bindings {
+		binding := &m.bindings[i]
+		if binding.EventKind != "" && kind != binding.EventKind ||
 			binding.Control != "" && binding.Control != values.control ||
 			len(binding.Controls) > 0 && !equalControls(binding.Controls, values.controls) ||
 			binding.Phase != "" && binding.Phase != values.phase ||
@@ -246,6 +255,19 @@ func (m *Mapper) mapInput(
 				binding.ConnectionState != values.connectionState {
 			continue
 		}
+		matches = append(matches, i)
+	}
+	result := make([]Event, 0, len(matches))
+	if len(matches) == 0 {
+		return result
+	}
+	source := input.Header()
+	if processing == nil {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+	}
+	for _, index := range matches {
+		binding := &m.bindings[index]
 		var header teleop.Header
 		if processing != nil {
 			header = processing.NewHeader(
@@ -263,14 +285,21 @@ func (m *Mapper) mapInput(
 					Stream:   m.fallbackStream,
 					Sequence: m.fallbackSeq[source.ID.Session],
 				},
-				DeviceID:        source.DeviceID,
-				ObservedAt:      source.ObservedAt,
-				ReceivedAt:      source.ReceivedAt,
-				PublishedAt:     source.PublishedAt,
-				DeviceTimestamp: source.DeviceTimestamp,
-				Causes:          []teleop.EventID{source.ID},
-				Synthetic:       source.Synthetic,
+				DeviceID:          source.DeviceID,
+				ObservedAt:        source.ObservedAt,
+				ReceivedAt:        source.ReceivedAt,
+				PublishedAt:       source.PublishedAt,
+				Monotonic:         source.Monotonic,
+				ReceivedMonotonic: source.ReceivedMonotonic,
+				DeviceTimestamp:   source.DeviceTimestamp,
+				Causes:            []teleop.EventID{source.ID},
+				Synthetic:         source.Synthetic,
 			}
+		}
+		value := values.value
+		if value.Vector != nil && len(result) > 0 {
+			vector := *value.Vector
+			value.Vector = &vector
 		}
 		result = append(result, Event{
 			Meta:     header,
@@ -278,7 +307,7 @@ func (m *Mapper) mapInput(
 			Phase:    values.phase,
 			Control:  values.control,
 			Controls: slices.Clone(values.controls),
-			Value:    values.value,
+			Value:    value,
 		})
 	}
 	return result

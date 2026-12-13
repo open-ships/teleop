@@ -257,3 +257,38 @@ func (processing *testProcessingContext) NewHeader(
 }
 
 func (*testProcessingContext) Now() time.Time { return time.Unix(100, 0) }
+
+// Standalone fan-out should allow one application handler to modify its
+// result without changing the other handler's input.
+func TestActionVectorOwnership(t *testing.T) {
+	m := action.New(action.OnStick("cursor", teleop.LeftStick), action.OnStick("debug", teleop.LeftStick))
+	src := teleop.StickEvent{
+		Meta:  teleop.Header{ID: teleop.EventID{Session: teleop.SessionID{1}, Stream: "input", Sequence: 1}},
+		Stick: teleop.LeftStick, Position: teleop.Stick{X: 0.25},
+	}
+	events := m.Map(src)
+	if len(events) != 2 || events[0].Value.Vector == nil || events[1].Value.Vector == nil {
+		t.Fatal("two vector actions expected")
+	}
+	events[0].Value.Vector.X = 0.75
+	if events[1].Value.Vector.X != src.Position.X {
+		t.Errorf("mutating %s changed %s from %v to %v", events[0].Action, events[1].Action, src.Position.X, events[1].Value.Vector.X)
+	}
+}
+
+func TestStandaloneActionTime(t *testing.T) {
+	e := teleop.ButtonEvent{Button: teleop.ButtonFaceSouth, Pressed: true, Meta: teleop.Header{ReceivedMonotonic: 300 * time.Millisecond}}
+	e.Meta.Monotonic = 320 * time.Millisecond
+	e.Phase = teleop.PhasePressed
+	m := action.New(action.OnButton("play", e.Button, e.Phase))
+	got := m.Map(e)[0].Meta
+	if got.Monotonic != e.Meta.Monotonic || got.ReceivedMonotonic != e.Meta.ReceivedMonotonic {
+		t.Fatalf("standalone action lost timing, Monotonic=%s ReceivedMonotonic=%s", got.Monotonic, got.ReceivedMonotonic)
+	}
+}
+
+func TestCheckedMapperRejectsInvalidBinding(t *testing.T) {
+	if m, err := action.NewChecked(action.OnStick("invalid", "unknown")); m != nil || err == nil {
+		t.Fatalf("got %v, %v", m, err)
+	}
+}

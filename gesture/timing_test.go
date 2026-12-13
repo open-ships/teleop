@@ -227,3 +227,66 @@ func TestGestureRejectsNonFiniteConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func timedEdge(seq uint64, at time.Duration, id teleop.ControlID, pressed bool) teleop.ButtonEvent {
+	return teleop.ButtonEvent{Meta: teleop.Header{ID: teleop.EventID{Session: teleop.SessionID{1}, Stream: "input", Sequence: seq}, ObservedAt: time.Unix(100, 0).Add(at), ReceivedMonotonic: at}, Button: id, Pressed: pressed}
+}
+
+func TestHoldFollowedByChord(t *testing.T) {
+	a, b := teleop.ButtonFaceSouth, teleop.ButtonFaceEast
+	r := gesture.New(gesture.Config{Chords: []gesture.ChordSpec{{Name: "combo", Buttons: []teleop.ControlID{a, b}}}})
+	r.Recognize(timedEdge(1, time.Millisecond, a, true))
+	start := r.AdvanceMonotonic(teleop.SessionID{1}, time.Second)
+	if len(start) != 1 || start[0].Type != gesture.Hold {
+		t.Fatal(start)
+	}
+	var rest []gesture.Event
+	rest = append(rest, r.Recognize(timedEdge(2, 1100*time.Millisecond, b, true))...)
+	rest = append(rest, r.Recognize(timedEdge(3, 1200*time.Millisecond, b, false))...)
+	rest = append(rest, r.Recognize(timedEdge(4, 1300*time.Millisecond, a, false))...)
+	rest = append(rest, r.Recognize(teleop.ConnectionEvent{Meta: timedEdge(5, 1500*time.Millisecond, a, false).Meta, State: teleop.Disconnected})...)
+	count := 0
+	for _, e := range rest {
+
+		if e.Type == gesture.Hold && e.Phase == teleop.PhaseEnded {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected 1 end for prior hold, got %d", count)
+	}
+}
+
+func TestDoubleTapAcrossHold(t *testing.T) {
+	r := gesture.New(gesture.Config{DoubleTapWindow: 2 * time.Second})
+	for i, ms := range []int{1, 101, 200, 1000, 1100, 1200} {
+		got := r.Recognize(timedEdge(uint64(i+1), time.Duration(ms)*time.Millisecond, teleop.ButtonFaceSouth, i%2 == 0))
+		if i == 5 && (len(got) != 1 || got[0].Type != gesture.Tap) {
+			t.Fatalf("expected fresh Tap following completed Hold, got %v", got)
+		}
+	}
+}
+
+func TestSyntheticResetCancelsTapHistoryAndDoesNotStartHold(t *testing.T) {
+	r := gesture.New(gesture.Config{DoubleTapWindow: 2 * time.Second})
+	button := teleop.ButtonFaceSouth
+	r.Recognize(timedEdge(1, 0, button, true))
+	r.Recognize(timedEdge(2, 10*time.Millisecond, button, false))
+	r.Recognize(timedEdge(3, 100*time.Millisecond, button, true))
+	reset := timedEdge(4, 800*time.Millisecond, button, false)
+	reset.Meta.Synthetic = true
+	if got := r.Recognize(reset); len(got) != 0 {
+		t.Fatal(got)
+	}
+	r.Recognize(timedEdge(5, time.Second, button, true))
+	got := r.Recognize(timedEdge(6, time.Second+time.Millisecond, button, false))
+	if len(got) != 1 || got[0].Type != gesture.Tap {
+		t.Fatal(got)
+	}
+}
+
+func TestCheckedRecognizerRejectsInvalidConfiguration(t *testing.T) {
+	if r, err := gesture.NewChecked(gesture.Config{HoldMinimum: -1}); r != nil || err == nil {
+		t.Fatalf("got %v, %v", r, err)
+	}
+}
