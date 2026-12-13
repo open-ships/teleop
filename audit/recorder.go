@@ -1938,12 +1938,17 @@ func Verify(
 	return verification, nil
 }
 
+// nextLine returns a view valid until the next read. Multi-buffer records
+// need a copy because ReadSlice reuses the reader buffer.
 func nextLine(reader *bufio.Reader) ([]byte, bool, error) {
-	line := make([]byte, 0, 64*1024)
+	var line []byte
 	for {
 		fragment, err := reader.ReadSlice('\n')
 		if len(line)+len(fragment) > MaxRecordSize {
 			return nil, false, ErrRecordTooLarge
+		}
+		if line == nil && err == nil {
+			return fragment[:len(fragment)-1], true, nil
 		}
 		line = append(line, fragment...)
 		switch {
