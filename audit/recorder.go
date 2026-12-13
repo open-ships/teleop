@@ -353,6 +353,9 @@ type VerifyOptions struct {
 	RequireWitness bool
 	// RequireFooter rejects an interrupted or still-open stream.
 	RequireFooter bool
+	// RejectTornTail rejects an unterminated final line even when the
+	// footer is optional. Leave it false to recover a complete prefix.
+	RejectTornTail bool
 	// AllowUnverified permits a stream that explicitly declares no hash chain.
 	AllowUnverified bool
 	// RequireAuthentication rejects non-HMAC chains.
@@ -1502,7 +1505,7 @@ func Verify(
 		}
 		lineNumber++
 		if !complete {
-			if options.RequireFooter {
+			if options.RequireFooter || options.RejectTornTail {
 				return verification, fmt.Errorf("%w: torn audit line %d", ErrIncomplete, lineNumber)
 			}
 			break
@@ -1787,7 +1790,6 @@ func Verify(
 				)
 			}
 			footer = true
-			verification.Complete = true
 			if signatureRequired && headVerified {
 				if err := releasePending(); err != nil {
 					return verification, err
@@ -1880,7 +1882,7 @@ func Verify(
 			RecordedAt:    disk.RecordedAt,
 			Kind:          disk.Kind,
 			Header:        header,
-			Payload:       append(json.RawMessage(nil), disk.Payload...),
+			Payload:       disk.Payload, // RawMessage.UnmarshalJSON owns this copy.
 			PreviousHash:  disk.PreviousHash,
 			Hash:          disk.Hash,
 			EncodingError: encodingError,
@@ -1911,6 +1913,7 @@ func Verify(
 	if options.RequireFooter && !footer {
 		return verification, fmt.Errorf("%w: footer is missing", ErrIncomplete)
 	}
+	verification.Complete = footer
 	verification.Integrity = verification.Chain == chainSHA256 ||
 		verification.Chain == chainHMAC
 	verification.Authenticated = verification.Chain == chainHMAC

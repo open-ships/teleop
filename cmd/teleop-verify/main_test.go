@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/open-ships/teleop"
@@ -49,6 +51,18 @@ func TestIncidentVerifierRequiresIndependentTrustAndWithholdsFailedTimeline(t *t
 	}
 	if !bytes.Contains(output.Bytes(), []byte(`"type":"event"`)) || !bytes.Contains(output.Bytes(), []byte(`"MatchedWitnesses":1`)) {
 		t.Fatalf("missing witnessed timeline: %s", output.Bytes())
+	}
+	output.Reset()
+	for _, budget := range []int{0, len(witness), len(witness) + 1} {
+		output.Reset()
+		err := run(append([]string{"-max-witness-bytes", strconv.Itoa(budget)}, args...), &output, &diagnostics)
+		if budget <= len(witness) {
+			if err == nil || !strings.Contains(err.Error(), "-max-witness-bytes") || output.Len() != 0 {
+				t.Fatalf("witness budget %d: %v, output %s", budget, err, output.Bytes())
+			}
+		} else if err != nil {
+			t.Fatalf("exact witness budget: %v", err)
+		}
 	}
 	output.Reset()
 	if err := os.WriteFile(logPath, append(data.Bytes(), []byte("{}\n")...), 0o600); err != nil {

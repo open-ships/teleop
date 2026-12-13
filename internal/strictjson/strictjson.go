@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -72,16 +73,29 @@ func scan(d *json.Decoder, depth int) error {
 // Object requires exactly these case-sensitive, non-null fields. Validate must
 // be called on the complete enclosing document first.
 func Object(data []byte, names ...string) (map[string]json.RawMessage, error) {
+	return ObjectWithOptional(data, names)
+}
+
+// ObjectWithOptional applies Object's case and null rules while permitting
+// explicitly named optional fields. Validate the enclosing document first.
+func ObjectWithOptional(data []byte, required []string, optional ...string) (map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return nil, err
 	}
-	if len(fields) != len(names) {
+	if fields == nil || len(fields) < len(required) || len(fields) > len(required)+len(optional) {
 		return nil, errors.New("unexpected or missing JSON fields")
 	}
-	for _, name := range names {
+	for _, name := range required {
 		if value, ok := fields[name]; !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
 			return nil, fmt.Errorf("missing or null field %q", name)
+		}
+	}
+	if len(fields) > len(required) {
+		for name, value := range fields {
+			if !slices.Contains(required, name) && (!slices.Contains(optional, name) || bytes.Equal(bytes.TrimSpace(value), []byte("null"))) {
+				return nil, fmt.Errorf("unexpected or null field %q", name)
+			}
 		}
 	}
 	return fields, nil
