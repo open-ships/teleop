@@ -5,18 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/open-ships/teleop/internal/strictjson"
 	"io"
 	"math"
 	"slices"
-	"strings"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/strictjson"
 	"github.com/open-ships/teleop/profiles"
 )
 
 // ErrMappingRequired means discovery succeeded but input has no explicit mapping.
 var ErrMappingRequired = errors.New("generic: device mapping required")
+
+// ErrAmbiguousInput means multiple controls or a diagonal hat were active
+// during setup. Release all controls before retrying the current step.
+var ErrAmbiguousInput = errors.New("generic: ambiguous input")
+
+// ErrInvalidBaseline reports a held digital control in the setup baseline.
+var ErrInvalidBaseline = errors.New("generic: release all controls and retry setup")
 
 // BindingMode converts one raw input into a digital control.
 type BindingMode string
@@ -65,9 +71,27 @@ func NewMapping(device Device, profile profiles.Profile) Mapping {
 	return Mapping{Version: 1, Profile: profile.ID, Match: DeviceMatch{Backend: d.Backend, VendorID: d.VendorID, ProductID: d.ProductID, Name: d.Name, Fingerprint: device.Fingerprint()}}
 }
 func (m Mapping) clone() Mapping { m.Bindings = slices.Clone(m.Bindings); return m }
-func (m Mapping) matches(d Device) bool {
-	want := NewMapping(d, profiles.Profile{}).Match
-	return m.Match == want
+
+// Struct decoding accepts case-insensitive field aliases. Check the exact
+// document shape first so a second spelling cannot override a binding.
+func validateMappingFields(data []byte) error {
+	fields, err := strictjson.Object(data, "version", "profile", "match", "bindings")
+	if err != nil {
+		return fmt.Errorf("mapping: %w", err)
+	}
+	if _, err := strictjson.Object(fields["match"], "backend", "vendor_id", "product_id", "name", "fingerprint"); err != nil {
+		return fmt.Errorf("mapping match: %w", err)
+	}
+	var bindings []json.RawMessage
+	if err := json.Unmarshal(fields["bindings"], &bindings); err != nil {
+		return err
+	}
+	for index, raw := range bindings {
+		if _, err := strictjson.Object(raw, "control", "input", "mode"); err != nil {
+			return fmt.Errorf("mapping binding %d: %w", index, err)
+		}
+	}
+	return nil
 }
 
 // LoadMapping rejects unknown fields, oversized files, and trailing documents.
@@ -83,14 +107,12 @@ func LoadMapping(r io.Reader) (Mapping, error) {
 	if err := strictjson.Validate(data, 1<<20); err != nil {
 		return Mapping{}, err
 	}
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	dec.DisallowUnknownFields()
-	var m Mapping
-	if err := dec.Decode(&m); err != nil {
+	if err := validateMappingFields(data); err != nil {
 		return Mapping{}, err
 	}
-	if err := dec.Decode(new(any)); err != io.EOF {
-		return Mapping{}, fmt.Errorf("mapping must contain exactly one JSON document")
+	var m Mapping
+	if err := json.Unmarshal(data, &m); err != nil {
+		return Mapping{}, err
 	}
 	if err := m.validateDocument(); err != nil {
 		return Mapping{}, err
@@ -142,45 +164,73 @@ func validateProfile(p profiles.Profile) error {
 		if c.ID == "" || seen[c.ID] || (c.Kind != teleop.ControlButton && c.Kind != teleop.ControlDPad) {
 			return fmt.Errorf("%w: profile must contain unique digital controls", teleop.ErrInvalidState)
 		}
-		if c.Kind == teleop.ControlDPad && c.ID != teleop.DPadUp && c.ID != teleop.DPadDown && c.ID != teleop.DPadLeft && c.ID != teleop.DPadRight {
-			return fmt.Errorf("%w: invalid D-pad control %s", teleop.ErrInvalidState, c.ID)
+		switch c.ID {
+		case teleop.StickLeft, teleop.StickRight, teleop.TriggerLeft, teleop.TriggerRight:
+			return fmt.Errorf("%w: %s is an analog control", teleop.ErrInvalidState, c.ID)
+		case teleop.DPadUp, teleop.DPadRight, teleop.DPadDown, teleop.DPadLeft:
+			if c.Kind != teleop.ControlDPad {
+				return fmt.Errorf("%w: %s requires D-pad kind", teleop.ErrInvalidState, c.ID)
+			}
+		default:
+			if c.Kind != teleop.ControlButton {
+				return fmt.Errorf("%w: invalid D-pad control %s", teleop.ErrInvalidState, c.ID)
+			}
 		}
 		seen[c.ID] = true
 	}
 	return nil
 }
 
-func (m Mapping) validate(d Device, p profiles.Profile) error {
+type preparedBinding struct {
+	control teleop.ControlID
+	input   RawControl
+	mode    BindingMode
+}
+
+// A prepared mapping belongs to one open attachment. It also retains the
+// complete layout so every changed sample is checked, including unused axes.
+type preparedMapping struct {
+	device   Device
+	bindings []preparedBinding
+}
+
+func (m Mapping) prepare(d Device, p profiles.Profile, identity DeviceMatch) (preparedMapping, error) {
 	if err := m.validateDocument(); err != nil {
-		return err
+		return preparedMapping{}, err
 	}
-	if !m.matches(d) || m.Profile != p.ID {
-		return fmt.Errorf("%w: mapping identity or profile mismatch", teleop.ErrInvalidState)
+	if m.Match != identity || m.Profile != p.ID {
+		return preparedMapping{}, fmt.Errorf("%w: mapping identity or profile mismatch", teleop.ErrInvalidState)
 	}
 	if len(m.Bindings) != len(p.Controls) {
-		return fmt.Errorf("%w: map every profile control", teleop.ErrInvalidState)
+		return preparedMapping{}, fmt.Errorf("%w: map every profile control", teleop.ErrInvalidState)
 	}
-	inputs := map[string]RawControl{}
+	inputs := make(map[string]RawControl, len(d.Controls))
 	for _, c := range d.Controls {
+		if _, exists := inputs[c.ID]; exists || c.ID == "" {
+			return preparedMapping{}, fmt.Errorf("%w: empty or duplicate input %q", teleop.ErrInvalidState, c.ID)
+		}
 		inputs[c.ID] = c
 	}
 	used := map[string]bool{}
+	prepared := preparedMapping{device: d, bindings: make([]preparedBinding, 0, len(m.Bindings))}
 	for _, b := range m.Bindings {
 		if !slices.ContainsFunc(p.Controls, func(c teleop.ControlDescriptor) bool { return c.ID == b.Control }) {
-			return fmt.Errorf("%w: %s is not in profile %s", teleop.ErrInvalidState, b.Control, p.ID)
+			return preparedMapping{}, fmt.Errorf("%w: %s is not in profile %s", teleop.ErrInvalidState, b.Control, p.ID)
 		}
 		c, ok := inputs[b.Input]
 		if !ok || !compatible(c, b.Mode) {
-			return fmt.Errorf("%w: incompatible input %s for %s", teleop.ErrInvalidState, b.Input, b.Control)
+			return preparedMapping{}, fmt.Errorf("%w: incompatible input %s for %s", teleop.ErrInvalidState, b.Input, b.Control)
 		}
 		key := b.Input + "/" + string(b.Mode)
 		if used[key] {
-			return fmt.Errorf("%w: input %s assigned twice", teleop.ErrInvalidState, key)
+			return preparedMapping{}, fmt.Errorf("%w: input %s assigned twice", teleop.ErrInvalidState, key)
 		}
 		used[key] = true
+		prepared.bindings = append(prepared.bindings, preparedBinding{control: b.Control, input: c, mode: b.Mode})
 	}
-	return nil
+	return prepared, nil
 }
+
 func compatible(c RawControl, m BindingMode) bool {
 	switch m {
 	case Button:
@@ -241,17 +291,13 @@ func validateRaw(d Device, raw RawState) error {
 	}
 	return nil
 }
-func (m Mapping) apply(d Device, raw RawState) (teleop.State, error) {
-	if err := validateRaw(d, raw); err != nil {
+func (m preparedMapping) apply(raw RawState) (teleop.State, error) {
+	if err := validateRaw(m.device, raw); err != nil {
 		return teleop.State{}, err
 	}
-	controls := map[string]RawControl{}
-	for _, c := range d.Controls {
-		controls[c.ID] = c
-	}
 	var state teleop.State
-	for _, b := range m.Bindings {
-		state.SetButton(b.Control, pressed(controls[b.Input], raw[b.Input], b.Mode))
+	for _, b := range m.bindings {
+		state.SetButton(b.control, pressed(b.input, raw[b.input.ID], b.mode))
 	}
 	return state, nil
 }
@@ -272,7 +318,10 @@ func DetectBinding(d Device, baseline, current RawState, target teleop.ControlID
 		var mode BindingMode
 		switch c.Kind {
 		case RawButton:
-			if before == 0 && after != 0 {
+			if before != 0 {
+				return Binding{}, fmt.Errorf("%w: button %s was down at setup", ErrInvalidBaseline, c.ID)
+			}
+			if after != 0 {
 				mode = Button
 			}
 		case RawAxis:
@@ -285,7 +334,13 @@ func DetectBinding(d Device, baseline, current RawState, target teleop.ControlID
 				}
 			}
 		case RawHat:
-			if before < c.Minimum || before > c.Maximum {
+			if before >= c.Minimum && before <= c.Maximum {
+				return Binding{}, fmt.Errorf("%w: hat %s was active at setup", ErrInvalidBaseline, c.ID)
+			}
+			if after >= c.Minimum && after <= c.Maximum {
+				if !compatible(c, HatUp) {
+					return Binding{}, fmt.Errorf("%w: unsupported hat range for %s", teleop.ErrInvalidState, c.ID)
+				}
 				direction := after - c.Minimum
 				if c.Maximum-c.Minimum == 3 {
 					direction *= 2
@@ -299,12 +354,17 @@ func DetectBinding(d Device, baseline, current RawState, target teleop.ControlID
 					mode = HatDown
 				case 6:
 					mode = HatLeft
+				default:
+					return Binding{}, fmt.Errorf("%w: diagonal movement on %s", ErrAmbiguousInput, c.ID)
 				}
 			}
 		}
 		if mode != "" {
 			found = append(found, Binding{Control: target, Input: c.ID, Mode: mode})
 		}
+	}
+	if len(found) > 1 {
+		return Binding{}, fmt.Errorf("%w: observed %d controls", ErrAmbiguousInput, len(found))
 	}
 	if len(found) != 1 {
 		return Binding{}, fmt.Errorf("expected one input, observed %d", len(found))
@@ -317,5 +377,6 @@ func (m Mapping) Validate(d Device, p profiles.Profile) error {
 	if err := validateProfile(p); err != nil {
 		return err
 	}
-	return m.validate(d, p)
+	_, err := m.prepare(d, p, NewMapping(d, p).Match)
+	return err
 }
