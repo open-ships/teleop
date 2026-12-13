@@ -44,7 +44,7 @@ Three measurements answer different questions and must not be conflated:
 | --- | --- | --- |
 | State change | When did the canonical controller value last change? | `StateMeta.LastStateChangeMonotonic` |
 | Observation age | How old is the most recently published physical observation? | `StateMeta.ReceivedMonotonic`, `Decision.InputAge` |
-| Transport Health | When did the backend last independently confirm its documented OS/framework connection condition? | `TransportCheckSequence`, `LastTransportCheckMonotonic`, `TransportSilenceVerifiable` |
+| Transport Health | When did the backend last independently confirm its documented OS/framework connection condition? | `IndependentCheckSequence`, `LastIndependentCheckMonotonic`, `TransportSilenceVerifiable` |
 
 A change-driven backend may emit nothing while an operator holds a control
 steady. Repeating the old observation or publishing an application heartbeat
@@ -57,7 +57,13 @@ macOS checks exact retained-controller membership in
 `GCController.controllers`. Neither is a physical-controller or radio
 challenge, and both inherit OS disconnect-detection latency.
 
-The strict profile uses `TransportTimeout` as the silence deadline.
+The strict profile measures `TransportTimeout` from the last independent
+check. A probe just before session creation retains its actual age.
+Custom strict sources must populate the independent fields on `StateMeta`
+and set `TransportSilenceVerifiable` only for a completed check. The combined
+`TransportCheckSequence` and `LastTransportCheckMonotonic` fields remain
+available for diagnostics and include ordinary observations.
+
 It does not trip solely because an unchanged state has an old observation age,
 or because observation-age metadata is marked stale, while independent
 Transport Health remains fresh. If stale handling synthesizes a neutral

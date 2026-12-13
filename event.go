@@ -265,6 +265,9 @@ type LivenessEvent struct {
 	LastTransportCheckMonotonic time.Duration `json:"last_transport_check_monotonic"`
 	TransportAge                time.Duration `json:"transport_age"`
 	TransportSilenceVerifiable  bool          `json:"transport_silence_verifiable"`
+	// Independent checks are distinct from the combined transport counters.
+	IndependentCheckSequence      uint64        `json:"independent_check_sequence,omitempty"`
+	LastIndependentCheckMonotonic time.Duration `json:"last_independent_check_monotonic,omitempty"`
 }
 
 // Header implements Event.

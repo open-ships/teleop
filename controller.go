@@ -88,6 +88,13 @@ type StateMeta struct {
 	// unchanged. It does not imply a fresh physical-device or radio response.
 	// When false, elapsed silence is explicitly unverifiable.
 	TransportSilenceVerifiable bool
+
+	// IndependentCheckSequence is the source's completed health-check generation.
+	// Zero means no independent check. Input reports never advance these fields.
+	IndependentCheckSequence uint64
+	// LastIndependentCheckMonotonic can be negative when a source performed
+	// its initial check just before the controller session began.
+	LastIndependentCheckMonotonic time.Duration
 }
 
 // TransportHealth is an InputSource Adapter's latest independently sampled
@@ -201,13 +208,10 @@ type Controller struct {
 
 	sinks []*sinkRunner
 
-	processorDisabled            []bool
-	lastLiveness                 time.Time
-	startedAt                    time.Time
-	healthSource                 TransportHealthSource
-	lastTransportHealthSequence  uint64
-	lastTransportHealthMonotonic time.Duration
-	transportSilenceVerifiable   bool
+	processorDisabled []bool
+	lastLiveness      time.Time
+	startedAt         time.Time
+	healthSource      TransportHealthSource
 }
 
 type sourceResult struct {
@@ -566,18 +570,20 @@ func (c *Controller) handleObservation(observation Observation, receivedAt time.
 		lastStateChange = observationEvent.Meta.ReceivedMonotonic
 	}
 	nextMeta := StateMeta{
-		ObservedAt:                  observation.ObservedAt,
-		ReceivedAt:                  receivedAt,
-		PublishedAt:                 observationEvent.Meta.PublishedAt,
-		ReceivedMonotonic:           observationEvent.Meta.ReceivedMonotonic,
-		Sequence:                    observationEvent.Meta.ID.Sequence,
-		Connected:                   true,
-		Synthetic:                   invalid,
-		Invalid:                     invalid,
-		LastStateChangeMonotonic:    lastStateChange,
-		LastTransportCheckMonotonic: observationEvent.Meta.ReceivedMonotonic,
-		TransportCheckSequence:      previousMeta.TransportCheckSequence + 1,
-		TransportSilenceVerifiable:  c.transportSilenceVerifiable,
+		ObservedAt:                    observation.ObservedAt,
+		ReceivedAt:                    receivedAt,
+		PublishedAt:                   observationEvent.Meta.PublishedAt,
+		ReceivedMonotonic:             observationEvent.Meta.ReceivedMonotonic,
+		Sequence:                      observationEvent.Meta.ID.Sequence,
+		Connected:                     true,
+		Synthetic:                     invalid,
+		Invalid:                       invalid,
+		LastStateChangeMonotonic:      lastStateChange,
+		LastTransportCheckMonotonic:   max(previousMeta.LastTransportCheckMonotonic, observationEvent.Meta.ReceivedMonotonic),
+		TransportCheckSequence:        previousMeta.TransportCheckSequence + 1,
+		TransportSilenceVerifiable:    previousMeta.TransportSilenceVerifiable,
+		IndependentCheckSequence:      previousMeta.IndependentCheckSequence,
+		LastIndependentCheckMonotonic: previousMeta.LastIndependentCheckMonotonic,
 	}
 	if err := c.publishWithCommit(observationEvent, func() {
 		c.stateMu.Lock()
@@ -610,7 +616,7 @@ func (c *Controller) onTick(now time.Time) error {
 	if err := c.checkClock(now); err != nil {
 		return err
 	}
-	if err := c.refreshTransportHealth(now); err != nil {
+	if err := c.refreshTransportHealth(); err != nil {
 		return err
 	}
 	c.stateMu.RLock()
@@ -640,16 +646,18 @@ func (c *Controller) onTick(now time.Time) error {
 			)
 		}
 		if err := c.publish(LivenessEvent{
-			Meta:                        c.nextHeaderAt("input", now, now, 0, nil, true),
-			State:                       status,
-			LastObserved:                meta.ObservedAt,
-			LastReceived:                meta.ReceivedAt,
-			Age:                         age,
-			LastStateChangeMonotonic:    meta.LastStateChangeMonotonic,
-			TransportCheckSequence:      meta.TransportCheckSequence,
-			LastTransportCheckMonotonic: meta.LastTransportCheckMonotonic,
-			TransportAge:                transportAge,
-			TransportSilenceVerifiable:  meta.TransportSilenceVerifiable,
+			Meta:                          c.nextHeaderAt("input", now, now, 0, nil, true),
+			State:                         status,
+			LastObserved:                  meta.ObservedAt,
+			LastReceived:                  meta.ReceivedAt,
+			Age:                           age,
+			LastStateChangeMonotonic:      meta.LastStateChangeMonotonic,
+			TransportCheckSequence:        meta.TransportCheckSequence,
+			LastTransportCheckMonotonic:   meta.LastTransportCheckMonotonic,
+			TransportAge:                  transportAge,
+			TransportSilenceVerifiable:    meta.TransportSilenceVerifiable,
+			IndependentCheckSequence:      meta.IndependentCheckSequence,
+			LastIndependentCheckMonotonic: meta.LastIndependentCheckMonotonic,
 		}); err != nil {
 			return err
 		}
@@ -665,84 +673,6 @@ func (c *Controller) onTick(now time.Time) error {
 		}
 	}
 	return nil
-}
-
-func (c *Controller) refreshTransportHealth(now time.Time) error {
-	if c.healthSource == nil {
-		return nil
-	}
-	health, err := readTransportHealth(c.healthSource)
-	if err != nil {
-		return err
-	}
-	c.transportSilenceVerifiable = health.SilenceVerifiable
-	if c.lastTransportHealthSequence > 0 &&
-		health.Sequence < c.lastTransportHealthSequence {
-		return fmt.Errorf(
-			"%w: transport health sequence regressed from %d to %d",
-			ErrInvalidState,
-			c.lastTransportHealthSequence,
-			health.Sequence,
-		)
-	}
-	if health.Sequence == 0 || health.Sequence == c.lastTransportHealthSequence {
-		c.stateMu.Lock()
-		c.meta.TransportSilenceVerifiable = health.SilenceVerifiable
-		if health.Sequence > 0 && !health.Connected {
-			c.meta.Connected = false
-		}
-		c.stateMu.Unlock()
-		if health.Sequence > 0 && !health.Connected {
-			return ErrDisconnected
-		}
-		return nil
-	}
-	checkedAt := health.CheckedAt
-	if checkedAt.IsZero() {
-		return fmt.Errorf(
-			"%w: transport health sequence %d has no check time",
-			ErrInvalidState,
-			health.Sequence,
-		)
-	}
-	checkedMonotonic := c.clocks.since(checkedAt)
-	nowMonotonic := c.clocks.since(now)
-	checkedMonotonic = min(max(checkedMonotonic, 0), nowMonotonic)
-	if c.lastTransportHealthSequence > 0 &&
-		checkedMonotonic < c.lastTransportHealthMonotonic {
-		return fmt.Errorf(
-			"%w: transport health time regressed from %s to %s",
-			ErrInvalidState,
-			c.lastTransportHealthMonotonic,
-			checkedMonotonic,
-		)
-	}
-	c.lastTransportHealthSequence = health.Sequence
-	c.lastTransportHealthMonotonic = checkedMonotonic
-	c.stateMu.Lock()
-	c.meta.LastTransportCheckMonotonic = max(
-		c.meta.LastTransportCheckMonotonic,
-		checkedMonotonic,
-	)
-	c.meta.TransportCheckSequence++
-	c.meta.TransportSilenceVerifiable = health.SilenceVerifiable
-	if !health.Connected {
-		c.meta.Connected = false
-	}
-	c.stateMu.Unlock()
-	if !health.Connected {
-		return ErrDisconnected
-	}
-	return nil
-}
-
-func readTransportHealth(source TransportHealthSource) (health TransportHealth, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: transport health: %v", ErrCallbackPanic, recovered)
-		}
-	}()
-	return source.TransportHealth(), nil
 }
 
 func (c *Controller) neutralize(now time.Time, reason string) error {

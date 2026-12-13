@@ -32,11 +32,11 @@ func newAuthorityTestSource() *authorityTestSource {
 	return &authorityTestSource{
 		session: session,
 		meta: teleop.StateMeta{
-			Sequence:                    1,
-			Connected:                   true,
-			TransportSilenceVerifiable:  true,
-			TransportCheckSequence:      1,
-			LastTransportCheckMonotonic: 0,
+			Sequence:                      1,
+			Connected:                     true,
+			TransportSilenceVerifiable:    true,
+			IndependentCheckSequence:      1,
+			LastIndependentCheckMonotonic: 0,
 		},
 		done: make(chan struct{}),
 	}
@@ -70,8 +70,8 @@ func (source *authorityTestSource) setState(state teleop.State) {
 	source.state = state.Clone()
 	source.meta.Sequence++
 	source.meta.ReceivedMonotonic = source.now
-	source.meta.LastTransportCheckMonotonic = source.now
-	source.meta.TransportCheckSequence++
+	source.meta.LastIndependentCheckMonotonic = source.now
+	source.meta.IndependentCheckSequence++
 }
 
 type memoryEvidence struct {
@@ -1728,8 +1728,8 @@ func TestAuthorityWithMaritimeGuardBootstrapsWatchdogAfterSafeAck(t *testing.T) 
 	source.mu.Lock()
 	source.now = 2 * time.Second
 	source.meta.ReceivedMonotonic = source.now
-	source.meta.LastTransportCheckMonotonic = source.now
-	source.meta.TransportCheckSequence++
+	source.meta.LastIndependentCheckMonotonic = source.now
+	source.meta.IndependentCheckSequence++
 	source.mu.Unlock()
 	if err := authority.Arm(t.Context(), "neutral and ready"); err != nil {
 		t.Fatalf("strict Arm after stale Bind heartbeat: %v", err)

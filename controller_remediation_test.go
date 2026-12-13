@@ -966,7 +966,9 @@ func TestTransportHealthDistinguishesSteadyStateFromUnverifiedSilence(t *testing
 		if !ok || liveness.TransportCheckSequence < after.TransportCheckSequence {
 			continue
 		}
-		if !liveness.TransportSilenceVerifiable ||
+		if liveness.IndependentCheckSequence != 2 ||
+			liveness.LastIndependentCheckMonotonic != after.LastIndependentCheckMonotonic ||
+			!liveness.TransportSilenceVerifiable ||
 			liveness.LastStateChangeMonotonic != after.LastStateChangeMonotonic ||
 			liveness.LastTransportCheckMonotonic != after.LastTransportCheckMonotonic ||
 			liveness.TransportAge < 0 {

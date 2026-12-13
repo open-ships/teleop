@@ -387,8 +387,8 @@ func TestGuardRejectsFutureMonotonicEvidence(t *testing.T) {
 		source := newFakeSource()
 		source.setMeta(func(meta *teleop.StateMeta) {
 			meta.TransportSilenceVerifiable = true
-			meta.TransportCheckSequence = 1
-			meta.LastTransportCheckMonotonic = time.Second
+			meta.IndependentCheckSequence = 1
+			meta.LastIndependentCheckMonotonic = time.Second
 		})
 		if err := guard.Bind(source); err != nil {
 			t.Fatal(err)
@@ -900,6 +900,12 @@ func TestStrictMaritimeProfileRequiresTransportProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := newFakeSource()
+	source.setMeta(func(meta *teleop.StateMeta) {
+		// Neither the combined observation count nor an adapter claiming
+		// verifiable silence establishes a completed independent check.
+		meta.TransportCheckSequence = 1
+		meta.TransportSilenceVerifiable = true
+	})
 	if err := guard.Bind(source); err != nil {
 		t.Fatal(err)
 	}
@@ -917,8 +923,8 @@ func TestStrictMaritimeProfileRequiresTransportProof(t *testing.T) {
 	checkedAt := source.Monotonic()
 	source.setMeta(func(meta *teleop.StateMeta) {
 		meta.TransportSilenceVerifiable = true
-		meta.TransportCheckSequence = 1
-		meta.LastTransportCheckMonotonic = checkedAt
+		meta.IndependentCheckSequence = 1
+		meta.LastIndependentCheckMonotonic = checkedAt
 	})
 	guard.Heartbeat()
 	if err := guard.Arm(); err != nil {
@@ -939,7 +945,7 @@ func TestStrictMaritimeProfileUsesFreshTransportProofForSteadyState(t *testing.T
 	source := newFakeSource()
 	source.setMeta(func(meta *teleop.StateMeta) {
 		meta.TransportSilenceVerifiable = true
-		meta.TransportCheckSequence = 1
+		meta.IndependentCheckSequence = 1
 	})
 	if err := guard.Bind(source); err != nil {
 		t.Fatal(err)
@@ -963,8 +969,8 @@ func TestStrictMaritimeProfileUsesFreshTransportProofForSteadyState(t *testing.T
 	source.advance(30 * time.Millisecond)
 	checkedAt := source.Monotonic()
 	source.setMeta(func(meta *teleop.StateMeta) {
-		meta.TransportCheckSequence++
-		meta.LastTransportCheckMonotonic = checkedAt
+		meta.IndependentCheckSequence++
+		meta.LastIndependentCheckMonotonic = checkedAt
 		meta.Stale = true
 	})
 	guard.Heartbeat()

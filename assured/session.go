@@ -1175,7 +1175,7 @@ func waitForTransport(
 		if snapshotErr != nil {
 			return errors.Join(ErrTransportUnverifiable, snapshotErr)
 		}
-		if meta.TransportSilenceVerifiable && meta.TransportCheckSequence > 0 && meta.Connected {
+		if age, ok := meta.IndependentTransportAge(controller.Monotonic()); ok && meta.Connected && age < timeout {
 			return nil
 		}
 		select {
