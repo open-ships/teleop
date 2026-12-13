@@ -84,3 +84,25 @@ func TestChangingInputCannotExtendIndependentCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestTransportExpiresDuringStartupWitness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := exactSource(false)
+		if err := src.Push(t.Context(), teleop.State{}); err != nil {
+			t.Fatal(err)
+		}
+		anchor := &delayedAnchor{witnessAnchor: &witnessAnchor{}, delay: 550 * time.Millisecond}
+		cfg, _ := validConfig(t, &syncStore{}, anchor, &acceptingActuator{})
+		cfg.CheckpointInterval = 10 * time.Second
+		cfg.WitnessTimeout = 4 * time.Second
+		cfg.ShutdownTimeout = 4 * time.Second
+		session, err := assured.OpenSource(t.Context(), src, cfg)
+		if session != nil {
+			_ = session.Close()
+			t.Fatal("stale transport passed startup witness")
+		}
+		if !errors.Is(err, assured.ErrTransportUnverifiable) || len(anchor.snapshot()) == 0 {
+			t.Fatalf("expected a transport failure after witnessing, got %v", err)
+		}
+	})
+}

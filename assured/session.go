@@ -355,6 +355,12 @@ func open(
 		return nil, errors.Join(err, session.closeNow())
 	}
 
+	// The independent check can expire while Bind or the first witness
+	// is outstanding. Never hand out a ready session on that stale check.
+	if ready, err := transportReady(controller, config.Safety.TransportTimeout); !ready || err != nil {
+		return nil, errors.Join(ErrTransportUnverifiable, err, session.closeNow())
+	}
+
 	go session.finalizeWhenControllerStops()
 	return session, nil
 }
@@ -595,6 +601,19 @@ func validateDescriptor(descriptor teleop.Descriptor) error {
 	return nil
 }
 
+func transportReady(controller *teleop.Controller, timeout time.Duration) (bool, error) {
+	_, meta, err := controllerSnapshot(controller)
+	if err != nil {
+		return false, err
+	}
+	now, err := controllerMonotonic(controller)
+	if err != nil {
+		return false, err
+	}
+	age, ok := meta.IndependentTransportAge(now)
+	return meta.Connected && ok && age < timeout, nil
+}
+
 func waitForTransport(
 	ctx context.Context,
 	controller *teleop.Controller,
@@ -605,11 +624,11 @@ func waitForTransport(
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		_, meta, snapshotErr := controllerSnapshot(controller)
-		if snapshotErr != nil {
-			return errors.Join(ErrTransportUnverifiable, snapshotErr)
+		ready, err := transportReady(controller, timeout)
+		if err != nil {
+			return errors.Join(ErrTransportUnverifiable, err)
 		}
-		if age, ok := meta.IndependentTransportAge(controller.Monotonic()); ok && meta.Connected && age < timeout {
+		if ready {
 			return nil
 		}
 		select {
