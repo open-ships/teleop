@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"runtime"
@@ -154,7 +155,7 @@ func run() (err error) {
 		openOptions = append(openOptions, teleop.WithAuditSink(recorder))
 	}
 
-	controller, err := registry.Open(ctx, device.Type, device.ID, openOptions...)
+	controller, subscription, err := openMonitor(ctx, registry, device, streaming, openOptions...)
 	if err != nil {
 		return err
 	}
@@ -164,17 +165,6 @@ func run() (err error) {
 		}
 	}()
 
-	delivery := teleop.DeliveryLatest
-	if streaming {
-		delivery = teleop.DeliveryLossless
-	}
-	subscription, err := controller.Subscribe(teleop.SubscriptionOptions{
-		Delivery: delivery,
-		Buffer:   8192,
-	})
-	if err != nil {
-		return err
-	}
 	defer func() {
 		if closeErr := subscription.Close(); closeErr != nil {
 			err = errors.Join(err, fmt.Errorf("close subscription: %w", closeErr))
@@ -182,9 +172,31 @@ func run() (err error) {
 	}()
 
 	if streaming {
-		return streamJSON(ctx, subscription)
+		return streamJSON(ctx, subscription, os.Stdout)
 	}
 	return runTUI(ctx, controller, subscription, config.audit)
+}
+
+// Attach the appropriate stream before any input can be published. Latches
+// can recover current state for a late subscriber but cannot recover edges.
+func openMonitor(
+	ctx context.Context, registry *teleop.Registry, device teleop.Descriptor,
+	streaming bool, options ...teleop.OpenOption,
+) (teleop.GameController, teleop.Subscription, error) {
+	options = append(options, teleop.WithDeferredStart())
+	controller, err := registry.Open(ctx, device.Type, device.ID, options...)
+	if err != nil {
+		return nil, nil, err
+	}
+	delivery := teleop.DeliveryLatest
+	if streaming {
+		delivery = teleop.DeliveryLossless
+	}
+	sub, err := controller.Subscribe(teleop.SubscriptionOptions{Delivery: delivery, Buffer: 8192})
+	if err != nil {
+		return nil, nil, errors.Join(err, controller.Close())
+	}
+	return controller, sub, nil
 }
 
 func printDevices(devices []teleop.Descriptor) {
@@ -230,8 +242,8 @@ func selectDevice(devices []teleop.Descriptor, id teleop.DeviceID) (teleop.Descr
 	return teleop.Descriptor{}, fmt.Errorf("controller %q is not connected", id)
 }
 
-func streamJSON(ctx context.Context, subscription teleop.Subscription) error {
-	encoder := json.NewEncoder(os.Stdout)
+func streamJSON(ctx context.Context, subscription teleop.Subscription, output io.Writer) error {
+	encoder := json.NewEncoder(output)
 	encoder.SetEscapeHTML(false)
 	for {
 		event, err := subscription.Next(ctx)
