@@ -165,14 +165,18 @@ type ReplayFaultError struct {
 func (err *ReplayFaultError) Error() string { return "audit replay contains a fault: " + err.Reason }
 
 // Observations extracts replayable source observations. It returns the intact
-// prefix together with ReplayFaultError when a gap has no following
-// observation or a session ended unexpectedly.
+// prefix together with ReplayFaultError for an unexpected disconnect, a
+// trailing gap or an in-session synthetic reset. Source replay supplies its
+// own terminal neutralization at EOF. Use Events for exact recorded resets,
+// timestamps and derived events.
 func Observations(records []Record) ([]teleop.Observation, error) {
 	var (
 		result     []teleop.Observation
 		pendingGap *teleop.SourceGap
 		faults     []string
+		terminal   bool
 	)
+recordsLoop:
 	for _, record := range records {
 		if record.EncodingError != "" {
 			reason := fmt.Sprintf("%s event encoding failed: %s", record.Kind, record.EncodingError)
@@ -207,6 +211,20 @@ func Observations(records []Record) ([]teleop.Observation, error) {
 			var event teleop.ObservationEvent
 			if err := json.Unmarshal(record.Payload, &event); err != nil {
 				return result, fmt.Errorf("decode observation event: %w", err)
+			}
+			if terminal {
+				faults = append(faults, "observation follows terminal neutralization")
+				break recordsLoop
+			}
+			if event.Meta.Synthetic || record.Header.Synthetic {
+				if event.Native.Format == "teleop.synthetic.disconnect" {
+					terminal = true
+					continue
+				}
+				// A source observation would make a controller-generated
+				// reset look physical. End the usable prefix before it.
+				faults = append(faults, fmt.Sprintf("synthetic reset at %s (%s)", event.Meta.ID, event.Native.Format))
+				break recordsLoop
 			}
 			result = append(result, teleop.Observation{
 				State:           event.Current.Clone(),
