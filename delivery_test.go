@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -87,6 +88,7 @@ func TestCloseReportsMissingTerminalEvidence(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- c.Close() }()
 	// The terminal connection reaches this subscriber before the sink is released.
+	neutral := nextEventOfKind(t, sub, teleop.EventObservation).(teleop.ObservationEvent)
 	ev := nextEventOfKind(t, sub, teleop.EventConnection).(teleop.ConnectionEvent)
 	if ev.State != teleop.Disconnected {
 		t.Fatal(ev.State)
@@ -96,11 +98,11 @@ func TestCloseReportsMissingTerminalEvidence(t *testing.T) {
 	var kinds []teleop.EventKind
 	for _, e := range sink.seen() {
 		kinds = append(kinds, e.Kind())
-		if v, ok := e.(teleop.ConnectionEvent); ok && v.State == teleop.Disconnected {
-			return
+		if e.Header().ID == neutral.Meta.ID || e.Header().ID == ev.Meta.ID {
+			t.Fatal("blocked sink unexpectedly admitted a terminal record")
 		}
 	}
-	if !errors.Is(closeErr, teleop.ErrPipelineOverflow) {
+	if !errors.Is(closeErr, teleop.ErrPipelineOverflow) || !strings.Contains(closeErr.Error(), "sink 0") || !strings.Contains(closeErr.Error(), neutral.Meta.ID.String()) {
 		t.Fatalf("disconnect omitted by sink, Close=%v, Err=%v, sink kinds=%v", closeErr, c.Err(), kinds)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 type sinkRunner struct {
 	controller *Controller
+	index      int
 	sink       EventSink
 	canonical  CanonicalEventSink
 	queue      chan sinkRecord
@@ -21,14 +22,16 @@ type sinkRunner struct {
 }
 
 type sinkRecord struct {
+	id        EventID
 	event     Event
 	canonical CanonicalEvent
 	complete  chan error
 }
 
-func newSinkRunner(controller *Controller, sink EventSink, buffer int) *sinkRunner {
+func newSinkRunner(controller *Controller, index int, sink EventSink, buffer int) *sinkRunner {
 	runner := &sinkRunner{
 		controller: controller,
+		index:      index,
 		sink:       sink,
 		queue:      make(chan sinkRecord, buffer),
 		done:       make(chan struct{}),
@@ -56,7 +59,7 @@ func (runner *sinkRunner) run() {
 			}
 			runner.mu.Unlock()
 			if first {
-				runner.controller.requestFatal(fmt.Errorf("record controller event: %w", failure))
+				runner.controller.requestFatal(failure)
 			}
 		}
 	}
@@ -68,12 +71,19 @@ func (runner *sinkRunner) record(record sinkRecord) error {
 		runner.controller.options.callbackTimeout,
 	)
 	defer cancel()
+	failure := func(err error) error {
+		return fmt.Errorf("sink %d failed to record event %s: %w", runner.index, record.id, err)
+	}
 	result := make(chan error, 1)
 	go func() {
 		var err error
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				err = fmt.Errorf("%w: %v", ErrCallbackPanic, recovered)
+			}
+			// Even a failing sink's Error method runs under the callback deadline.
+			if err != nil {
+				err = failure(err)
 			}
 			result <- err
 		}()
@@ -88,9 +98,9 @@ func (runner *sinkRunner) record(record sinkRecord) error {
 		return err
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return ErrCallbackTimeout
+			return failure(ErrCallbackTimeout)
 		}
-		return ErrClosed
+		return failure(ErrClosed)
 	}
 }
 
@@ -105,7 +115,7 @@ func (runner *sinkRunner) enqueue(record sinkRecord) error {
 	case runner.queue <- record:
 		return nil
 	default:
-		return ErrPipelineOverflow
+		return fmt.Errorf("sink %d could not admit event %s: %w", runner.index, record.id, ErrPipelineOverflow)
 	}
 }
 
@@ -148,15 +158,15 @@ func (c *Controller) stopSinks(deadline time.Time) error {
 	return result
 }
 
-func (c *Controller) enqueueSinks(event Event) error {
-	_, err := c.admitSinkRecords(event, false)
+func (c *Controller) enqueueSinks(event Event, id EventID) error {
+	_, err := c.admitSinkRecords(event, id, false)
 	return err
 }
 
 // recordSinks admits event to every sink and waits for every callback. Sink
 // callbacks remain bounded by the controller callback timeout.
-func (c *Controller) recordSinks(event Event) error {
-	completions, err := c.admitSinkRecords(event, true)
+func (c *Controller) recordSinks(event Event, id EventID) error {
+	completions, err := c.admitSinkRecords(event, id, true)
 	var result error
 	result = errors.Join(result, err)
 	for _, completion := range completions {
@@ -167,6 +177,7 @@ func (c *Controller) recordSinks(event Event) error {
 
 func (c *Controller) admitSinkRecords(
 	event Event,
+	id EventID,
 	synchronous bool,
 ) ([]<-chan error, error) {
 	var (
@@ -188,7 +199,7 @@ func (c *Controller) admitSinkRecords(
 	completions := make([]<-chan error, 0, len(c.sinks))
 	var result error
 	for _, sink := range c.sinks {
-		record := sinkRecord{}
+		record := sinkRecord{id: id}
 		if sink.canonical != nil {
 			if !hasCanonical {
 				return completions, fmt.Errorf("%w: canonical sink without frozen event", ErrInvalidState)

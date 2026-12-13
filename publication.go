@@ -126,9 +126,9 @@ func (c *Controller) dispatchWithMode(
 
 	var dispatchErr error
 	if synchronous {
-		dispatchErr = c.recordSinks(event)
+		dispatchErr = c.recordSinks(event, id)
 	} else {
-		dispatchErr = c.enqueueSinks(event)
+		dispatchErr = c.enqueueSinks(event, id)
 	}
 	if dispatchErr != nil && failFast {
 		// An authoritative sink that cannot accept the event invalidates the
@@ -251,11 +251,12 @@ func (c *Controller) recordSubscriptionGap(
 	if err := c.validateNextPublished(event.Meta.ID); err != nil {
 		return err
 	}
+	id := event.Meta.ID
 	var err error
 	if c.options.synchronousAudit {
-		err = c.recordSinks(event)
+		err = c.recordSinks(event, id)
 	} else {
-		err = c.enqueueSinks(event)
+		err = c.enqueueSinks(event, id)
 	}
 	if err != nil {
 		return err

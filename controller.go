@@ -270,8 +270,8 @@ func NewController(source InputSource, options ...OpenOption) (*Controller, erro
 		_ = source.Close()
 		return nil, fmt.Errorf("create controller session: %w", err)
 	}
-	for _, sink := range configured.sinks {
-		runner := newSinkRunner(controller, sink, configured.sinkBuffer)
+	for index, sink := range configured.sinks {
+		runner := newSinkRunner(controller, index, sink, configured.sinkBuffer)
 		controller.sinks = append(controller.sinks, runner)
 		go runner.run()
 	}
