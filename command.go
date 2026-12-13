@@ -290,3 +290,62 @@ func (c *Controller) handleCommand(request commandRequest) error {
 	}
 	return err
 }
+
+func (c *Controller) closeCommandAdmission() {
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
+	if !c.commandAccepting {
+		return
+	}
+	c.commandAccepting = false
+	close(c.commandClosed)
+}
+
+func (c *Controller) signalCommandSpace() {
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
+	if !c.commandAccepting {
+		return
+	}
+	if c.commandSpace != nil {
+		close(c.commandSpace)
+		c.commandSpace = nil
+	}
+}
+
+// drainCommands publishes every command already accepted into the queue. It
+// uses terminal dispatch because the pipeline is shutting down and a failed
+// sink must not suppress delivery of the remainder.
+func (c *Controller) drainCommands() {
+	for {
+		select {
+		case request := <-c.external:
+			event := CommandEvent{
+				Meta: c.nextHeaderAt(
+					"command",
+					request.issuedAt,
+					request.issuedAt,
+					0,
+					request.command.Causes,
+					false,
+				),
+				Command:    request.command.Name,
+				Payload:    request.payload,
+				Authorized: request.command.Authorized,
+				Reason:     request.command.Reason,
+			}
+			c.publishTerminal(event)
+			if request.response != nil {
+				request.response <- commandResult{
+					id: event.Meta.ID,
+					err: errors.Join(
+						ErrCommandPublicationUncertain,
+						ErrClosed,
+					),
+				}
+			}
+		default:
+			return
+		}
+	}
+}
