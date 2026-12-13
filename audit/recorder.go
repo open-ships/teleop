@@ -547,14 +547,12 @@ func (r *Recorder) EvidenceStatus() EvidenceStatus {
 			r.closeErr,
 		),
 	}
-	anchors := r.anchors
+	// Admission holds r.mu while publishing to the anchor runner. Sample
+	// that runner in the same lock order so receipts cannot get ahead of
+	// the local counters. Anchor callbacks run outside the runner lock.
+	stats := r.AnchorStats()
 	r.mu.Unlock()
-
-	if anchors == nil {
-		return status
-	}
-	stats := anchors.stats()
-	status.LastWitness = cloneWitnessReceipt(stats.LastReceipt)
+	status.LastWitness = stats.LastReceipt
 	if status.LastWitness != nil {
 		status.WitnessedEvents = status.LastWitness.Checkpoint.EventCount
 		// A tree head describes the records before the head while its signature
@@ -587,13 +585,15 @@ func (r *Recorder) WaitForWitness(
 	if ctx == nil {
 		return WitnessReceipt{}, errors.New("teleop/audit: nil witness context")
 	}
-	r.mu.Lock()
-	anchors := r.anchors
-	r.mu.Unlock()
-	if anchors == nil {
+	if err := ctx.Err(); err != nil {
+		return WitnessReceipt{}, err
+	}
+	// The runner is immutable after construction. A blocked store must
+	// never prevent callers from canceling an independent witness wait.
+	if r.anchors == nil {
 		return WitnessReceipt{}, ErrWitnessRequired
 	}
-	return anchors.wait(ctx, eventCount)
+	return r.anchors.wait(ctx, eventCount)
 }
 
 func (r *Recorder) startCheckpointTimer() {
