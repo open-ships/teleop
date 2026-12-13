@@ -190,3 +190,27 @@ func TestAdapterSupersededSentinelCannotPreserveArm(t *testing.T) {
 		t.Error("next live command accepted despite failure after send")
 	}
 }
+
+func TestMissingActuatorTransitionIsSticky(t *testing.T) {
+	base := &memoryEvidence{}
+	storeErr := errors.New("missing live acknowledgment")
+	e := safety.EvidenceFunc(func(ctx context.Context, r safety.EvidenceRecord) (safety.EvidenceID, error) {
+		if r.Kind == safety.EvidenceAcknowledged && !r.Actuator.Fallback {
+			return "", storeErr
+		}
+		return base.Commit(ctx, r)
+	})
+	a := policyAuthority(t, safety.CommandPolicyFunc(func(_ context.Context, r safety.PolicyRequest) (safety.PolicyDecision, error) {
+		return permitThrough(r.EvaluatedAt.Add(time.Minute)), nil
+	}), e, newFakeActuator())
+	out, err := a.Apply(t.Context(), safety.ApplyRequest{Intent: safety.Command{Name: "test"}})
+	if !errors.Is(err, storeErr) || !out.FallbackAcknowledged {
+		t.Fatalf("recovery: %+v %v", out, err)
+	}
+	if err := a.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(a.EvidenceError(), storeErr) {
+		t.Fatalf("evidence error cleared: %v", a.EvidenceError())
+	}
+}

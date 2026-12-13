@@ -189,7 +189,7 @@ func (c *Controller) prepareCommand(
 	if command.Name == "" {
 		return commandRequest{}, fmt.Errorf("%w: command name is empty", ErrInvalidState)
 	}
-	if err := c.validateCommandCauses(command.Causes); err != nil {
+	if err := c.ValidateCommandCauses(command.Causes); err != nil {
 		return commandRequest{}, err
 	}
 	var payload json.RawMessage
@@ -220,7 +220,10 @@ func (c *Controller) closedError() error {
 	return ErrClosed
 }
 
-func (c *Controller) validateCommandCauses(causes []EventID) error {
+// ValidateCommandCauses checks that every supplied cause belongs to the
+// controller's published prefix. A successful check remains valid for the
+// lifetime of this controller. Recording a command repeats the check.
+func (c *Controller) ValidateCommandCauses(causes []EventID) error {
 	if len(causes) == 0 {
 		return nil
 	}

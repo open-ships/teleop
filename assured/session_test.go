@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1252,7 +1253,7 @@ func (source *blockingRumbleSource) SetRumble(ctx context.Context, rumble teleop
 
 func TestCloseSerializesWithInflightRumbleAndLeavesOutputStopped(t *testing.T) {
 	store := &syncStore{}
-	config, _ := validConfig(t, store, &witnessAnchor{}, &acceptingActuator{})
+	config, public := validConfig(t, store, &witnessAnchor{}, &acceptingActuator{})
 	source := &blockingRumbleSource{
 		FakeSource: exactSource(true),
 		entered:    make(chan struct{}),
@@ -1273,9 +1274,16 @@ func TestCloseSerializesWithInflightRumbleAndLeavesOutputStopped(t *testing.T) {
 	}
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- session.Close() }()
-	close(source.release)
-	if err := <-rumbleDone; err != nil {
-		t.Fatalf("SetRumble: %v", err)
+	// Leave the source blocked. Shutdown must cancel the operation, retain
+	// its outcome, then stop the device before finalizing the signed log.
+	defer close(source.release)
+	select {
+	case err := <-rumbleDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SetRumble: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close failed to cancel output")
 	}
 	select {
 	case err := <-closeDone:
@@ -1288,6 +1296,23 @@ func TestCloseSerializesWithInflightRumbleAndLeavesOutputStopped(t *testing.T) {
 	if got := source.Rumble(); got != (teleop.Rumble{}) {
 		t.Fatalf("rumble after serialized Close = %+v", got)
 	}
+	records, _, err := audit.ReadTrusted(bytes.NewReader(store.bytes()), public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range records {
+		if r.Kind != teleop.EventCommand {
+			continue
+		}
+		var e teleop.CommandEvent
+		if err := json.Unmarshal(r.Payload, &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Command == "assured.rumble.outcome" && !e.Authorized && strings.Contains(e.Reason, context.Canceled.Error()) {
+			return
+		}
+	}
+	t.Fatal("missing canceled rumble outcome")
 }
 
 func TestDonePublishesFinalCloseError(t *testing.T) {

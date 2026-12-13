@@ -39,7 +39,7 @@ func (authority *Authority) Apply(
 		fallback, fallbackErr := authority.executeFallbackLocked(
 			ctx,
 			Decision{State: StateSafe, Reasons: []Reason{ReasonOperator}},
-			request.Causes,
+			nil,
 			failureDetail,
 		)
 		return fallback, errors.Join(err, fallbackErr)
@@ -59,6 +59,25 @@ func (authority *Authority) Apply(
 		cancel()
 		authority.endApply(activeID)
 	}()
+	// Only the owning Controller has the contiguous publication index.
+	// Custom low-level sources still validate their causes at evidence admission.
+	if controller, ok := authority.source.(*teleop.Controller); ok && len(request.Causes) > 0 {
+		if causeErr := controller.ValidateCommandCauses(request.Causes); causeErr != nil {
+			authority.markActiveFallback(activeID)
+			const detail = "application supplied an unpublished command cause"
+			authority.inhibit(detail)
+			trusted := authority.withDecisionInputCause(nil, decision)
+			evidenceCtx, cancelEvidence := authority.safetyContext(ctx)
+			_, recordErr := authority.commit(evidenceCtx, EvidenceRecord{
+				Kind: EvidenceRejected, Requested: commandPointer(requested),
+				Causes: trusted, RejectedCauses: request.Causes, Error: detail,
+			})
+			cancelEvidence()
+			fallback, fallbackErr := authority.executeFallbackLocked(ctx, Decision{State: StateSafe, Reasons: []Reason{ReasonOperator}}, trusted, detail)
+			fallback.Requested = requested
+			return fallback, errors.Join(causeErr, recordErr, fallbackErr)
+		}
+	}
 	request.Causes = authority.withDecisionInputCause(request.Causes, decision)
 
 	var policyDecision *PolicyDecision
@@ -94,7 +113,7 @@ func (authority *Authority) Apply(
 		fallback, fallbackErr := authority.executeFallbackLocked(
 			ctx,
 			decision,
-			request.Causes,
+			authority.withDecisionInputCause(nil, decision),
 			"decision evidence unavailable",
 		)
 		fallback.Requested = requested

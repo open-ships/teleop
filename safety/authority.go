@@ -147,6 +147,9 @@ type EvidenceRecord struct {
 	ParentID   EvidenceID       `json:"parent_id,omitempty"`
 	DecisionID EvidenceID       `json:"decision_id,omitempty"`
 	Causes     []teleop.EventID `json:"causes,omitempty"`
+	// RejectedCauses retains a rejected application-supplied list as
+	// diagnostics only. These IDs are never parents of the evidence record.
+	RejectedCauses []teleop.EventID `json:"rejected_causes,omitempty"`
 
 	Lifecycle      *LifecycleEvidence      `json:"lifecycle,omitempty"`
 	Decision       *Decision               `json:"decision,omitempty"`
@@ -162,6 +165,7 @@ type EvidenceRecord struct {
 // Clone returns an isolated record suitable for retaining asynchronously.
 func (record EvidenceRecord) Clone() EvidenceRecord {
 	record.Causes = slices.Clone(record.Causes)
+	record.RejectedCauses = slices.Clone(record.RejectedCauses)
 	if record.Policy != nil {
 		value := record.Policy.Clone()
 		record.Policy = &value
@@ -348,6 +352,7 @@ type Authority struct {
 	safeAwaitCall chan struct{}
 
 	stateMu       sync.Mutex
+	evidenceFault error
 	source        AuthoritySource
 	session       teleop.SessionID
 	bound         bool
@@ -854,10 +859,30 @@ func (authority *Authority) recordDecision(
 	})
 }
 
+// EvidenceError reports the first failure to journal an actuator transition.
+// A later successful fallback or close cannot repair an omitted transition.
+func (authority *Authority) EvidenceError() error {
+	authority.stateMu.Lock()
+	defer authority.stateMu.Unlock()
+	return authority.evidenceFault
+}
+
 func (authority *Authority) commit(
-	ctx context.Context,
-	record EvidenceRecord,
-) (EvidenceID, error) {
+	ctx context.Context, record EvidenceRecord,
+) (id EvidenceID, err error) {
+	if record.Actuator != nil {
+		defer func() {
+			if err == nil {
+				return
+			}
+			authority.stateMu.Lock()
+			defer authority.stateMu.Unlock()
+			if authority.evidenceFault == nil {
+				authority.evidenceFault = errors.Join(
+					fmt.Errorf("%w: missing %s evidence for command %d", ErrEvidence, record.Kind, record.CommandSequence), err)
+			}
+		}()
+	}
 	commitCtx, cancelCommit := context.WithTimeout(ctx, authority.ttl)
 	defer cancelCommit()
 	authority.recordSequence++
@@ -870,7 +895,7 @@ func (authority *Authority) commit(
 		}
 		record.RecordedAt = recordedAt
 	}
-	id, err := callEvidenceCommit(
+	id, err = callEvidenceCommit(
 		authority.evidence,
 		authority.evidenceCall,
 		commitCtx,

@@ -34,6 +34,10 @@ func (authority *Authority) executeFallbackLocked(
 		reason,
 	)
 	cancelDecision()
+	if decisionErr != nil {
+		// A rejected parent must never poison the independent fallback chain.
+		causes = authority.withDecisionInputCause(nil, decision)
+	}
 	executionCtx, cancelExecution := authority.safetyContext(ctx)
 	defer cancelExecution()
 	result, applyErr := authority.executeLocked(
