@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/open-ships/teleop"
 )
@@ -990,11 +991,17 @@ func encodeCommand(command Command) (encoded EncodedCommand, err error) {
 	if command.Name == "" {
 		return EncodedCommand{}, fmt.Errorf("%w: command name is empty", ErrInvalidAuthority)
 	}
+	if !utf8.ValidString(command.Name) {
+		return EncodedCommand{}, fmt.Errorf("%w: invalid UTF-8 in command name", ErrInvalidAuthority)
+	}
 	var payload json.RawMessage
 	if command.Payload != nil {
 		encoded, err := json.Marshal(command.Payload)
 		if err != nil {
 			return EncodedCommand{}, fmt.Errorf("encode command %q: %w", command.Name, err)
+		}
+		if !utf8.Valid(encoded) {
+			return EncodedCommand{}, fmt.Errorf("%w: invalid UTF-8 in command payload", ErrInvalidAuthority)
 		}
 		payload = encoded
 	}

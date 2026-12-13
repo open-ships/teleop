@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
+	"unicode/utf8"
 )
 
 // CanonicalEvent is an immutable event snapshot captured before asynchronous
@@ -81,15 +83,15 @@ func FreezeEvent(event Event) (frozen CanonicalEvent, err error) {
 
 	header := event.Header()
 	kind := event.Kind()
-	if kind == "" {
-		return CanonicalEvent{}, fmt.Errorf("%w: event kind is empty", ErrInvalidState)
+	if kind == "" || !utf8.ValidString(string(kind)) {
+		return CanonicalEvent{}, fmt.Errorf("%w: event kind is empty or invalid UTF-8", ErrInvalidState)
 	}
 	payload, marshalErr := json.Marshal(event)
 	if marshalErr != nil {
 		return CanonicalEvent{}, fmt.Errorf("marshal event %q: %w", kind, marshalErr)
 	}
-	if !json.Valid(payload) {
-		return CanonicalEvent{}, fmt.Errorf("%w: event %q produced invalid JSON", ErrInvalidState, kind)
+	if !utf8.Valid(payload) {
+		return CanonicalEvent{}, fmt.Errorf("%w: event %q produced invalid UTF-8", ErrInvalidState, kind)
 	}
 	var envelope struct {
 		Header *Header `json:"header"`
@@ -115,12 +117,18 @@ func FreezeEvent(event Event) (frozen CanonicalEvent, err error) {
 	}, nil
 }
 
+func equalEventTime(a, b time.Time) bool {
+	_, oa := a.Zone()
+	_, ob := b.Zone()
+	return oa == ob && a.Equal(b)
+}
+
 func equalHeaders(left, right Header) bool {
 	return left.ID == right.ID &&
 		left.DeviceID == right.DeviceID &&
-		left.ObservedAt.Equal(right.ObservedAt) &&
-		left.ReceivedAt.Equal(right.ReceivedAt) &&
-		left.PublishedAt.Equal(right.PublishedAt) &&
+		equalEventTime(left.ObservedAt, right.ObservedAt) &&
+		equalEventTime(left.ReceivedAt, right.ReceivedAt) &&
+		equalEventTime(left.PublishedAt, right.PublishedAt) &&
 		left.Monotonic == right.Monotonic &&
 		left.ReceivedMonotonic == right.ReceivedMonotonic &&
 		left.DeviceTimestamp == right.DeviceTimestamp &&

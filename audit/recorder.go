@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/internal/eventorder"
@@ -974,6 +975,11 @@ func (r *Recorder) checkpointLocked(reason string) error {
 }
 
 func (r *Recorder) writeCheckpointLocked(reason string) (Checkpoint, error) {
+	// JSON replaces malformed bytes in strings. Hash only text that can
+	// survive the wire encoding unchanged.
+	if !utf8.ValidString(reason) {
+		return Checkpoint{}, fmt.Errorf("%w: invalid UTF-8 in checkpoint reason", ErrInvalidEvent)
+	}
 	now, err := r.now()
 	if err != nil {
 		return Checkpoint{}, err
@@ -1306,6 +1312,11 @@ func (r *Recorder) writeLocked(record *diskRecord) (err error) {
 	}
 	if len(encoded)+1 > MaxRecordSize {
 		return fmt.Errorf("%w: %d bytes", ErrRecordTooLarge, len(encoded)+1)
+	}
+	// RawMessage is valid in isolation, but a payload at the decoder's
+	// nesting limit can exceed it inside the record envelope.
+	if !json.Valid(encoded) {
+		return fmt.Errorf("%w: encoded record exceeds JSON nesting limit", ErrInvalidEvent)
 	}
 	if _, err := r.writer.Write(encoded); err != nil {
 		return fmt.Errorf("write audit record: %w", err)

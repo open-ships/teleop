@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 )
 
 // Command describes a command an application issued to the system under
@@ -199,12 +200,15 @@ func (c *Controller) prepareCommand(
 	if command.Name == "" {
 		return commandRequest{}, fmt.Errorf("%w: command name is empty", ErrInvalidState)
 	}
+	if !utf8.ValidString(command.Name) || !utf8.ValidString(command.Reason) {
+		return commandRequest{}, fmt.Errorf("%w: invalid UTF-8 in command text", ErrInvalidState)
+	}
 	if err := c.ValidateCommandCauses(command.Causes); err != nil {
 		return commandRequest{}, err
 	}
 	var payload json.RawMessage
 	if command.Payload != nil {
-		encoded, err := json.Marshal(command.Payload)
+		encoded, err := marshalCommandPayload(command.Payload)
 		if err != nil {
 			return commandRequest{}, fmt.Errorf("marshal command payload: %w", err)
 		}
@@ -221,6 +225,22 @@ func (c *Controller) prepareCommand(
 	request.command.Causes = slices.Clone(command.Causes)
 	request.command.Payload = nil
 	return request, nil
+}
+
+// RawMessage and custom marshalers can return quoted bytes that the JSON
+// syntax checker accepts even when the encoded payload is not valid UTF-8.
+func marshalCommandPayload(value any) (data []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			data = nil
+			err = ErrCallbackPanic
+		}
+	}()
+	data, err = json.Marshal(value)
+	if err == nil && !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalidState)
+	}
+	return data, err
 }
 
 func (c *Controller) closedError() error {

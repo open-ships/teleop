@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/open-ships/teleop"
 )
@@ -73,5 +74,23 @@ func TestFreezeEventContainsThirdPartyPanic(t *testing.T) {
 	_, err := teleop.FreezeEvent(panickingEvent{})
 	if !errors.Is(err, teleop.ErrCallbackPanic) {
 		t.Fatalf("FreezeEvent error = %v, want ErrCallbackPanic", err)
+	}
+}
+
+type shiftedOffsetEvent struct {
+	Meta teleop.Header `json:"header"`
+}
+
+func (e shiftedOffsetEvent) Kind() teleop.EventKind { return "test.time" }
+func (e shiftedOffsetEvent) Header() teleop.Header {
+	h := e.Meta
+	h.ReceivedAt = h.ReceivedAt.In(time.FixedZone("other", 3600))
+	return h
+}
+
+func TestFreezeEventRequiresMatchingWallOffset(t *testing.T) {
+	_, err := teleop.FreezeEvent(shiftedOffsetEvent{Meta: teleop.Header{ReceivedAt: time.Unix(20, 0).UTC()}})
+	if !errors.Is(err, teleop.ErrInvalidState) {
+		t.Fatalf("mismatched wall offset: %v", err)
 	}
 }
