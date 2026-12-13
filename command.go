@@ -60,7 +60,8 @@ type commandResult struct {
 // MarshalJSON method; callers must bound that work. A full queue returns
 // ErrPipelineOverflow immediately; a safety-critical caller
 // should treat that error as a fault and inhibit output, because the command
-// it just issued is not in the record.
+// it just issued is not in the record. Cancellation is checked again after
+// serialization. Once admitted, a command cannot be retracted.
 func (c *Controller) RecordCommand(ctx context.Context, command Command) error {
 	request, err := c.prepareCommand(ctx, command, false)
 	if err != nil {
@@ -72,6 +73,9 @@ func (c *Controller) RecordCommand(ctx context.Context, command Command) error {
 	// than leaving an accepted request stranded until some unrelated Snapshot or
 	// Subscribe call.
 	c.start()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	accepted, open, _ := c.tryEnqueueCommand(request)
 	if accepted {
 		return nil
@@ -105,6 +109,9 @@ func (c *Controller) RecordCommandSync(ctx context.Context, command Command) (Ev
 
 	c.start()
 	for {
+		if err := ctx.Err(); err != nil {
+			return EventID{}, err
+		}
 		accepted, open, space := c.tryEnqueueCommand(request)
 		if accepted {
 			break
@@ -171,6 +178,9 @@ func (c *Controller) tryEnqueueCommand(
 	case c.external <- request:
 		return true, true, nil
 	default:
+		if request.response != nil && c.commandSpace == nil {
+			c.commandSpace = make(chan struct{})
+		}
 		return false, true, c.commandSpace
 	}
 }
@@ -245,6 +255,18 @@ func (c *Controller) ValidateCommandCauses(causes []EventID) error {
 }
 
 func (c *Controller) handleCommand(request commandRequest) error {
+	// A synchronous command is also a barrier for initial replay loss
+	// observed before the caller queued the command.
+	if request.response != nil {
+		select {
+		case <-c.lossReady:
+			if err := c.flushLatchLoss(); err != nil {
+				request.response <- commandResult{err: err}
+				return err
+			}
+		default:
+		}
+	}
 	event := CommandEvent{
 		Meta: c.nextHeaderAt(
 			"command",

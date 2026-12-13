@@ -197,6 +197,8 @@ type Controller struct {
 	subsMu       sync.Mutex
 	subscribers  map[*eventSubscription]struct{}
 	terminalErr  error
+	latchLoss    [DeliveryLatest + 1]subscriptionLoss
+	lossReady    chan struct{}
 	connection   Event
 	capabilities Event
 	observation  Event
@@ -277,12 +279,12 @@ func NewController(source InputSource, options ...OpenOption) (*Controller, erro
 		external:         make(chan commandRequest, configured.ingestBuffer),
 		fatal:            make(chan error, len(configured.sinks)+2),
 		commandAccepting: true,
-		commandSpace:     make(chan struct{}),
 		commandClosed:    make(chan struct{}),
 		clocks: newClockMonitor(
 			configured.clock.Now(),
 			configured.clockStepThreshold,
 		),
+		lossReady:    make(chan struct{}, 1),
 		subscribers:  make(map[*eventSubscription]struct{}),
 		allocated:    eventorder.New(MaxEventStreamsPerSession),
 		published:    eventorder.New(MaxEventStreamsPerSession),
@@ -378,7 +380,16 @@ func (c *Controller) Subscribe(options SubscriptionOptions) (Subscription, error
 		if event == nil {
 			continue
 		}
-		_, overflow := subscription.enqueue(cloneEvent(event))
+		dropped, overflow := subscription.enqueue(cloneEvent(event))
+		if dropped != 0 {
+			loss := &c.latchLoss[options.Delivery]
+			loss.count += dropped
+			loss.cause = event
+			select {
+			case c.lossReady <- struct{}{}:
+			default:
+			}
+		}
 		if overflow {
 			delete(c.subscribers, subscription)
 			break
@@ -447,6 +458,11 @@ func (c *Controller) run() {
 		case request := <-c.external:
 			c.signalCommandSpace()
 			if err := c.handleCommand(request); err != nil {
+				c.terminate(err)
+				return
+			}
+		case <-c.lossReady:
+			if err := c.flushLatchLoss(); err != nil {
 				c.terminate(err)
 				return
 			}
@@ -781,6 +797,7 @@ func (c *Controller) terminate(err error) {
 	c.cancelSource()
 	go c.closeSource()
 	c.finishSubscriptions(err)
+	c.addTerminalError(c.flushLatchLoss())
 	deadline := time.Now().Add(c.options.shutdownTimeout)
 	c.addTerminalError(c.stopSinks(deadline))
 	c.addTerminalError(c.waitSourceClose(deadline))
@@ -802,8 +819,10 @@ func (c *Controller) signalCommandSpace() {
 	if !c.commandAccepting {
 		return
 	}
-	close(c.commandSpace)
-	c.commandSpace = make(chan struct{})
+	if c.commandSpace != nil {
+		close(c.commandSpace)
+		c.commandSpace = nil
+	}
 }
 
 // drainCommands publishes every command already accepted into the queue. It
@@ -1022,6 +1041,7 @@ func (c *Controller) publishTerminal(event Event) {
 			output, err := c.callProcessor(processor, input)
 			if err != nil {
 				c.processorDisabled[index] = true
+				c.addTerminalError(err)
 				failed = true
 				break
 			}
@@ -1043,14 +1063,12 @@ func (c *Controller) publishTerminal(event Event) {
 	}
 }
 
-func (c *Controller) dispatchTerminal(event Event) (completed bool) {
-	defer func() {
-		if recover() != nil {
-			completed = false
-		}
-	}()
-	_ = c.dispatch(event, false)
-	return true
+func (c *Controller) dispatchTerminal(event Event) bool {
+	panicked, err := c.dispatchGuarded(event, false)
+	// Keep delivering neutralization to healthy stages and subscribers even
+	// if a sink is full. Close must still report the missing evidence.
+	c.addTerminalError(err)
+	return !panicked
 }
 
 func (c *Controller) processStages(inputs []Event, start int) error {
@@ -1074,7 +1092,7 @@ func (c *Controller) processStages(inputs []Event, start int) error {
 			if output == nil {
 				continue
 			}
-			if panicked, err := c.dispatchProcessorOutput(output, true); err != nil {
+			if panicked, err := c.dispatchGuarded(output, true); err != nil {
 				if panicked {
 					c.processorDisabled[index] = true
 				}
@@ -1113,7 +1131,7 @@ func (c *Controller) advanceProcessor(index int, processor Processor, now time.T
 		if event == nil {
 			continue
 		}
-		if panicked, err := c.dispatchProcessorOutput(event, true); err != nil {
+		if panicked, err := c.dispatchGuarded(event, true); err != nil {
 			if panicked {
 				c.processorDisabled[index] = true
 			}
@@ -1123,9 +1141,9 @@ func (c *Controller) advanceProcessor(index int, processor Processor, now time.T
 	return c.processStages(derived, index+1)
 }
 
-func (c *Controller) dispatchProcessorOutput(
+func (c *Controller) dispatchGuarded(
 	event Event,
-	reportLoss bool,
+	failFast bool,
 ) (panicked bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -1133,7 +1151,7 @@ func (c *Controller) dispatchProcessorOutput(
 			panicked = true
 		}
 	}()
-	return false, c.dispatch(event, reportLoss)
+	return false, c.dispatch(event, failFast)
 }
 
 func (c *Controller) callProcessor(processor Processor, event Event) ([]Event, error) {
@@ -1179,28 +1197,29 @@ func callGuarded(
 	}
 }
 
-func (c *Controller) dispatch(event Event, reportLoss bool) error {
+func (c *Controller) dispatch(event Event, failFast bool) error {
 	return c.dispatchWithMode(
 		event,
-		reportLoss,
+		failFast,
 		c.options.synchronousAudit,
 		nil,
 	)
 }
 
-func (c *Controller) dispatchSynchronous(event Event, reportLoss bool) error {
-	return c.dispatchWithMode(event, reportLoss, true, nil)
+func (c *Controller) dispatchSynchronous(event Event, failFast bool) error {
+	return c.dispatchWithMode(event, failFast, true, nil)
 }
 
 func (c *Controller) dispatchWithMode(
 	event Event,
-	reportLoss bool,
+	failFast bool,
 	synchronous bool,
 	commit func(),
 ) error {
+	kind := event.Kind()
 	id := event.Header().ID
 	identityErr := c.validateNextPublished(id)
-	if identityErr != nil && reportLoss {
+	if identityErr != nil && failFast {
 		return identityErr
 	}
 
@@ -1210,7 +1229,7 @@ func (c *Controller) dispatchWithMode(
 	} else {
 		dispatchErr = c.enqueueSinks(event)
 	}
-	if dispatchErr != nil && reportLoss {
+	if dispatchErr != nil && failFast {
 		// An authoritative sink that cannot accept the event invalidates the
 		// live path. Do not expose an activity to subscribers when the evidence
 		// pipeline has already reported that it cannot retain it.
@@ -1225,19 +1244,28 @@ func (c *Controller) dispatchWithMode(
 	// received the event ID, while retaining only one counter per stream.
 	if identityErr == nil {
 		identityErr = c.markPublished(id)
-		if identityErr != nil && reportLoss {
+		if identityErr != nil && failFast {
 			return identityErr
 		}
 	}
 
+	// Only built-in events can become latches. Their owned copies can be
+	// replayed by Subscribe without calling extension code under subsMu.
+	var latch Event
+	switch event.(type) {
+	case ConnectionEvent, *ConnectionEvent, CapabilitiesEvent, *CapabilitiesEvent, ObservationEvent, *ObservationEvent:
+		latch = cloneEvent(event)
+	}
 	c.subsMu.Lock()
-	switch event.Kind() {
-	case EventConnection:
-		c.connection = cloneEvent(event)
-	case EventCapabilities:
-		c.capabilities = cloneEvent(event)
-	case EventObservation:
-		c.observation = cloneEvent(event)
+	if latch != nil {
+		switch kind {
+		case EventConnection:
+			c.connection = latch
+		case EventCapabilities:
+			c.capabilities = latch
+		case EventObservation:
+			c.observation = latch
+		}
 	}
 	subscribers := make([]*eventSubscription, 0, len(c.subscribers))
 	for subscriber := range c.subscribers {
@@ -1263,27 +1291,15 @@ func (c *Controller) dispatchWithMode(
 		}
 		c.subsMu.Unlock()
 	}
-	if reportLoss {
-		if latestDropped > 0 {
-			dispatchErr = errors.Join(
-				dispatchErr,
-				c.recordSubscriptionGap(
-					event,
-					latestDropped,
-					"DeliveryLatest coalesced a full queue",
-				),
-			)
-		}
-		if losslessDropped > 0 {
-			dispatchErr = errors.Join(
-				dispatchErr,
-				c.recordSubscriptionGap(
-					event,
-					losslessDropped,
-					"DeliveryLossless subscription overflowed",
-				),
-			)
-		}
+	if identityErr != nil || dispatchErr != nil {
+		return errors.Join(dispatchErr, identityErr)
+	}
+	if latestDropped > 0 {
+		dispatchErr = c.recordSubscriptionGap(event, latestDropped, "DeliveryLatest coalesced a full queue")
+	}
+	if losslessDropped > 0 {
+		dispatchErr = errors.Join(dispatchErr,
+			c.recordSubscriptionGap(event, losslessDropped, "DeliveryLossless subscription overflowed"))
 	}
 	return dispatchErr
 }
@@ -1349,6 +1365,33 @@ func (c *Controller) admitSinkRecords(
 		}
 	}
 	return completions, result
+}
+
+type subscriptionLoss struct {
+	count uint64
+	cause Event
+}
+
+// Only the run loop allocates delivery IDs. Concurrent late subscribers
+// coalesce into one counter per policy, citing the latest triggering latch.
+func (c *Controller) flushLatchLoss() error {
+	c.subsMu.Lock()
+	losses := c.latchLoss
+	clear(c.latchLoss[:])
+	c.subsMu.Unlock()
+	for policy, loss := range losses {
+		if loss.count == 0 {
+			continue
+		}
+		reason := "DeliveryLossless overflowed during initial replay"
+		if DeliveryPolicy(policy) == DeliveryLatest {
+			reason = "DeliveryLatest coalesced during initial replay"
+		}
+		if err := c.recordSubscriptionGap(loss.cause, loss.count, reason); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Controller) recordSubscriptionGap(
@@ -1442,9 +1485,10 @@ func (c *Controller) requestFatal(err error) {
 
 func (c *Controller) finishSubscriptions(err error) {
 	c.subsMu.Lock()
-	if c.terminalErr == nil {
-		c.terminalErr = err
+	if c.terminalErr != nil {
+		err = errors.Join(err, c.terminalErr)
 	}
+	c.terminalErr = err
 	subscribers := make([]*eventSubscription, 0, len(c.subscribers))
 	for subscriber := range c.subscribers {
 		subscribers = append(subscribers, subscriber)
@@ -1695,7 +1739,6 @@ func newEventSubscription(
 		policy:     policy,
 		limit:      limit,
 		queue:      make([]Event, limit),
-		notify:     make(chan struct{}),
 	}
 }
 
@@ -1731,8 +1774,10 @@ func (s *eventSubscription) enqueue(event Event) (dropped uint64, fatal bool) {
 }
 
 func (s *eventSubscription) broadcastLocked() {
-	close(s.notify)
-	s.notify = make(chan struct{})
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = nil
+	}
 }
 
 func (s *eventSubscription) Next(ctx context.Context) (Event, error) {
@@ -1757,6 +1802,9 @@ func (s *eventSubscription) Next(ctx context.Context) (Event, error) {
 			}
 			s.mu.Unlock()
 			return nil, err
+		}
+		if s.notify == nil {
+			s.notify = make(chan struct{})
 		}
 		notify := s.notify
 		s.mu.Unlock()

@@ -32,12 +32,13 @@ func (r *Registry) Register(provider Provider) {
 	if provider == nil {
 		return
 	}
+	controllerType := provider.Type()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.providers == nil {
 		r.providers = make(map[ControllerType]Provider)
 	}
-	r.providers[provider.Type()] = provider
+	r.providers[controllerType] = provider
 }
 
 // Discover queries every provider, retaining successful results while joining
