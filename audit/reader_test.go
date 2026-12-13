@@ -115,3 +115,15 @@ func BenchmarkVerify1000SignedEvents(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkRecordButton(b *testing.B) {
+	r := NewRecorder(io.Discard, WithCheckpoints(0, 0))
+	defer r.Close()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 1; i <= b.N; i++ {
+		if err := r.Record(b.Context(), testButtonEvent(uint64(i))); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

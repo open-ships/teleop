@@ -2,7 +2,6 @@ package audit
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -802,7 +801,7 @@ func (r *Recorder) RecordCanonical(
 	snapshot := eventSnapshot{
 		header:  event.Header(),
 		kind:    event.Kind(),
-		payload: append(json.RawMessage(nil), event.JSON()...),
+		payload: event.JSON(),
 	}
 	if err := validateEventSnapshot(snapshot); err != nil {
 		return r.rejectEvent(err)
@@ -878,36 +877,18 @@ type eventSnapshot struct {
 	payload json.RawMessage
 }
 
+// CanonicalEvent has private fields. FreezeEvent is its only constructor and
+// already checked UTF-8, JSON and the entire header, including wall offsets.
+// The recorder additionally rejects ambiguous payloads on the evidence path.
 func validateEventSnapshot(snapshot eventSnapshot) error {
-	if snapshot.kind == "" {
-		return fmt.Errorf("%w: event kind is empty", ErrInvalidEvent)
+	if snapshot.kind == "" || len(snapshot.payload) == 0 {
+		return fmt.Errorf("%w: empty canonical event", ErrInvalidEvent)
 	}
-	if len(snapshot.payload) == 0 || !json.Valid(snapshot.payload) {
-		return fmt.Errorf("%w: event payload is not valid JSON", ErrInvalidEvent)
+	if len(snapshot.payload) >= MaxRecordSize {
+		return ErrRecordTooLarge
 	}
 	if err := rejectDuplicateJSONFields(snapshot.payload); err != nil {
 		return fmt.Errorf("%w: event payload: %v", ErrInvalidEvent, err)
-	}
-	var envelope struct {
-		Header *teleop.Header `json:"header"`
-	}
-	decoder := json.NewDecoder(bytes.NewReader(snapshot.payload))
-	if err := decoder.Decode(&envelope); err != nil {
-		return fmt.Errorf("%w: decode event header: %v", ErrInvalidEvent, err)
-	}
-	if envelope.Header == nil {
-		return fmt.Errorf("%w: event payload has no header", ErrInvalidEvent)
-	}
-	expected, err := json.Marshal(snapshot.header)
-	if err != nil {
-		return fmt.Errorf("%w: encode Event.Header: %v", ErrInvalidEvent, err)
-	}
-	actual, err := json.Marshal(envelope.Header)
-	if err != nil {
-		return fmt.Errorf("%w: encode payload header: %v", ErrInvalidEvent, err)
-	}
-	if !bytes.Equal(expected, actual) {
-		return fmt.Errorf("%w: payload header differs from Event.Header", ErrInvalidEvent)
 	}
 	return nil
 }
