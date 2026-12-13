@@ -92,7 +92,7 @@ func learnMapping(ctx context.Context, source generic.RawSource, profile profile
 	mapping := generic.NewMapping(device, profile)
 	for index, control := range profile.Controls {
 		fmt.Fprintf(output, "[%d/%d] Press and hold %s…\n", index+1, len(profile.Controls), terminalText(control.Label))
-		binding, err := learnControl(ctx, source, baseline, control.ID, mapping.Bindings)
+		binding, err := learnControl(ctx, source, baseline, control.ID, mapping.Bindings, output)
 		if err != nil {
 			return generic.Mapping{}, fmt.Errorf("learn %s: %w", control.Label, err)
 		}
@@ -134,9 +134,13 @@ func readSetupLine(ctx context.Context, input io.Reader) (string, error) {
 
 // Require a stable press for 40 ms to avoid learning a transient or ambiguous
 // multi-button press. Each step is bounded and respects cancellation.
-func learnControl(ctx context.Context, source generic.RawSource, baseline generic.RawState, target teleop.ControlID, previous []generic.Binding) (generic.Binding, error) {
+func learnControl(
+	ctx context.Context, source generic.RawSource, baseline generic.RawState,
+	target teleop.ControlID, previous []generic.Binding, output io.Writer,
+) (generic.Binding, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	device := source.Device()
 	var candidate generic.Binding
 	var since time.Time
 	for {
@@ -144,8 +148,17 @@ func learnControl(ctx context.Context, source generic.RawSource, baseline generi
 		if err != nil {
 			return generic.Binding{}, err
 		}
-		binding, err := generic.DetectBinding(source.Device(), baseline, raw, target)
+		binding, err := generic.DetectBinding(device, baseline, raw, target)
 		if err != nil {
+			if errors.Is(err, teleop.ErrInvalidState) || errors.Is(err, generic.ErrInvalidBaseline) {
+				return generic.Binding{}, err
+			}
+			if errors.Is(err, generic.ErrAmbiguousInput) {
+				fmt.Fprintln(output, "  More than one direction or button detected. Release all controls and retry this step.")
+				if err := waitReleased(ctx, source, baseline); err != nil {
+					return generic.Binding{}, err
+				}
+			}
 			since = time.Time{}
 			continue
 		}

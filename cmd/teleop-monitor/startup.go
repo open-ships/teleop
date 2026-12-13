@@ -56,7 +56,13 @@ func (s mappingStore) load() ([]generic.Mapping, error) {
 	if err != nil {
 		return nil, err
 	}
-	var mappings []generic.Mapping
+	type cached struct {
+		name     string
+		mapping  generic.Mapping
+		conflict bool
+	}
+	var entriesByIdentity []cached
+	byKey := make(map[string]int)
 	var loadErr error
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
@@ -67,10 +73,44 @@ func (s mappingStore) load() ([]generic.Mapping, error) {
 			loadErr = errors.Join(loadErr, fmt.Errorf("%s: %w", entry.Name(), err))
 			continue
 		}
-		mappings = replaceMapping(mappings, mapping)
+		key := mappingKey(mapping)
+		if index, ok := byKey[key]; ok {
+			earlier := &entriesByIdentity[index]
+			if !sameBindings(earlier.mapping.Bindings, mapping.Bindings) {
+				earlier.conflict = true
+				loadErr = errors.Join(loadErr, fmt.Errorf("conflicting saved mappings %q and %q for %s", earlier.name, entry.Name(), mapping.Match.Name))
+			}
+			continue
+		}
+		byKey[key] = len(entriesByIdentity)
+		entriesByIdentity = append(entriesByIdentity, cached{name: entry.Name(), mapping: mapping})
+	}
+	var mappings []generic.Mapping
+	for _, entry := range entriesByIdentity {
+		if !entry.conflict {
+			mappings = append(mappings, entry.mapping)
+		}
 	}
 	return mappings, loadErr
 }
+
+// Loading verified that each control occurs once. File order is immaterial.
+func sameBindings(left, right []generic.Binding) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	byControl := make(map[teleop.ControlID]generic.Binding, len(left))
+	for _, b := range left {
+		byControl[b.Control] = b
+	}
+	for _, b := range right {
+		if byControl[b.Control] != b {
+			return false
+		}
+	}
+	return true
+}
+
 func (s mappingStore) save(mapping generic.Mapping) error {
 	if s.directory == "" {
 		return errors.New("user configuration directory is unavailable")
