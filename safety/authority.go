@@ -293,6 +293,8 @@ type AuthorityConfig struct {
 	// must authenticate it and derive it from the receiving system.
 	RequireAppliedAcknowledgment bool
 	// Now is a deterministic wall-clock seam for evidence and lease envelopes.
+	// It may use a different epoch from the host. Grants and acknowledgments
+	// must use that same time base. Elapsed host time also bounds live leases.
 	// Safety input freshness remains on the Guard's monotonic controller clock.
 	Now func() time.Time
 }
@@ -338,9 +340,7 @@ type Authority struct {
 	requireAppliedAcknowledgment bool
 	policy                       CommandPolicy
 	policyCall                   chan struct{}
-	previousApplied              *EncodedCommand // serial protects the acknowledged baseline.
-	previouslyAppliedAt          time.Time
-	previousLiveExpiry           time.Time
+	baseline                     acknowledgedBaseline // protected by serial
 
 	processor *authorityProcessor
 	serial    chan struct{}

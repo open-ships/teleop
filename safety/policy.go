@@ -29,16 +29,15 @@ func (authority *Authority) evaluatePolicy(ctx context.Context, requested Encode
 	if err != nil {
 		return PolicyDecision{}, 0, errors.Join(ErrCommandPolicy, err)
 	}
-	if !authority.previousLiveExpiry.IsZero() && !now.Before(authority.previousLiveExpiry) {
+	if authority.baseline.expired(now) {
 		// Receiver expiry may have changed output to its safe state. Do not
 		// invent feedback: a new acknowledged fallback must establish baseline.
-		authority.previousApplied = nil
-		authority.previouslyAppliedAt = time.Time{}
+		authority.baseline = acknowledgedBaseline{}
 		return PolicyDecision{}, 0, fmt.Errorf("%w: previous command lease expired", ErrCommandPolicy)
 	}
 	decision, err := callCommandPolicy(ctx, authority.policy, authority.policyCall, PolicyRequest{
 		ControllerSession: authority.session, EvaluatedAt: now, Command: requested,
-		Input: input, PreviousApplied: authority.previousApplied, PreviouslyAppliedAt: authority.previouslyAppliedAt,
+		Input: input, PreviousApplied: authority.baseline.command, PreviouslyAppliedAt: authority.baseline.appliedAt,
 	})
 	if err != nil {
 		decision.Permit = false

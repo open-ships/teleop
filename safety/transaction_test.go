@@ -295,3 +295,53 @@ func TestFallbackDoesNotFormatExternalFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestLastIssuanceCallbackCannotExtendPredecessor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var stall atomic.Bool
+		config := safety.AuthorityConfig{
+			CommandTTL: time.Second, EngineeredSafeState: safety.Command{Name: "safe"},
+			Now: func() time.Time {
+				now := time.Now().Add(24 * time.Hour)
+				if stall.Swap(false) {
+					// Return the correct sample, but only after its baseline expired.
+					time.Sleep(50 * time.Millisecond)
+				}
+				return now
+			},
+			Policy: safety.CommandPolicyFunc(func(ctx context.Context, r safety.PolicyRequest) (safety.PolicyDecision, error) {
+				if r.Command.Name == "one" {
+					return permitThrough(r.EvaluatedAt.Add(50 * time.Millisecond)), nil
+				}
+				return permitThrough(r.EvaluatedAt.Add(time.Minute)), nil
+			}),
+		}
+		base := &memoryEvidence{}
+		evidence := safety.EvidenceFunc(func(ctx context.Context, r safety.EvidenceRecord) (safety.EvidenceID, error) {
+			if r.Kind == safety.EvidenceIntent && r.Applied.Name == "two" {
+				stall.Store(true)
+			}
+			return base.Commit(ctx, r)
+		})
+		a := newFakeActuator()
+		auth, err := safety.NewAuthority(config, evidence, a, safety.WithCommandTimeout(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := auth.Bind(t.Context(), newAuthorityTestSource()); err != nil {
+			t.Fatal(err)
+		}
+		if err := auth.Arm(t.Context(), "test"); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := auth.Apply(t.Context(), safety.ApplyRequest{Intent: safety.Command{Name: "one"}}); err != nil || res.Fallback {
+			t.Fatalf("first apply: %+v %v", res, err)
+		}
+		n := len(a.snapshot())
+		res, err := auth.Apply(t.Context(), safety.ApplyRequest{Intent: safety.Command{Name: "two"}})
+		sent := a.snapshot()[n:]
+		if !errors.Is(err, safety.ErrCommandPolicy) || len(sent) != 1 || !sent[0].Fallback || !res.FallbackAcknowledged {
+			t.Fatalf("apply: %+v %v, sends=%+v", res, err, sent)
+		}
+	})
+}
