@@ -2,6 +2,7 @@ package action_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -290,5 +291,39 @@ func TestStandaloneActionTime(t *testing.T) {
 func TestCheckedMapperRejectsInvalidBinding(t *testing.T) {
 	if m, err := action.NewChecked(action.OnStick("invalid", "unknown")); m != nil || err == nil {
 		t.Fatalf("got %v, %v", m, err)
+	}
+}
+
+func TestConcurrentStandaloneBatchesPreserveBindingOrder(t *testing.T) {
+	const size = 137 // exercise overflow beyond the local match storage
+	const callers = 16
+	control := teleop.ButtonFaceSouth
+	bindings := make([]action.Binding, size)
+	for i := range bindings {
+		bindings[i] = action.OnButton(action.ID(fmt.Sprintf("action-%d", i)), control, teleop.PhasePressed)
+	}
+	m := action.New(bindings...)
+	results := make(chan []action.Event, callers)
+	for i := range callers {
+		go func() {
+			results <- m.Map(teleop.ButtonEvent{Meta: teleop.Header{ID: teleop.EventID{Session: teleop.SessionID{1}, Stream: "input", Sequence: uint64(i + 1)}}, Button: control, Phase: teleop.PhasePressed, Pressed: true})
+		}()
+	}
+	var seen [callers*size + 1]bool
+	for range callers {
+		batch := <-results
+		if len(batch) != size {
+			t.Fatalf("got %d matches", len(batch))
+		}
+		for index, event := range batch {
+			seq := event.Meta.ID.Sequence
+			if seq == 0 || seq > callers*size || seen[seq] || seq != batch[0].Meta.ID.Sequence+uint64(index) {
+				t.Fatalf("duplicate, missing or reordered ID at %d: %v", index, event.Meta.ID)
+			}
+			seen[seq] = true
+			if event.Action != bindings[index].Action || len(event.Meta.Causes) != 1 || event.Meta.Causes[0] != batch[0].Meta.Causes[0] {
+				t.Fatalf("binding or parent mismatch at %d", index)
+			}
+		}
 	}
 }

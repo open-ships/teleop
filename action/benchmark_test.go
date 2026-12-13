@@ -12,7 +12,7 @@ var mappedEvents []action.Event
 
 func BenchmarkMapper(b *testing.B) {
 	event := teleop.ButtonEvent{Meta: teleop.Header{ID: teleop.EventID{Session: teleop.SessionID{1}, Stream: "input", Sequence: 1}}, Button: teleop.ButtonFaceSouth, Phase: teleop.PhasePressed, Pressed: true}
-	for _, size := range []int{12, 64} {
+	for _, size := range []int{12, 64, 128} {
 		for _, matches := range []int{0, 1, 4, size} {
 			b.Run(fmt.Sprintf("%d-bindings/%d-matches", size, matches), func(b *testing.B) {
 				bindings := make([]action.Binding, size)

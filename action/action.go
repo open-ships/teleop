@@ -262,11 +262,16 @@ func (m *Mapper) mapInput(
 		return result
 	}
 	source := input.Header()
+	var base uint64
 	if processing == nil {
+		// Reserve the whole batch with one map update. Concurrent callers can
+		// build their independent results without serializing allocations.
 		m.mu.Lock()
-		defer m.mu.Unlock()
+		base = m.fallbackSeq[source.ID.Session]
+		m.fallbackSeq[source.ID.Session] = base + uint64(len(matches))
+		m.mu.Unlock()
 	}
-	for _, index := range matches {
+	for offset, index := range matches {
 		binding := &m.bindings[index]
 		var header teleop.Header
 		if processing != nil {
@@ -278,12 +283,11 @@ func (m *Mapper) mapInput(
 			)
 			header.Synthetic = source.Synthetic
 		} else {
-			m.fallbackSeq[source.ID.Session]++
 			header = teleop.Header{
 				ID: teleop.EventID{
 					Session:  source.ID.Session,
 					Stream:   m.fallbackStream,
-					Sequence: m.fallbackSeq[source.ID.Session],
+					Sequence: base + uint64(offset) + 1,
 				},
 				DeviceID:          source.DeviceID,
 				ObservedAt:        source.ObservedAt,
