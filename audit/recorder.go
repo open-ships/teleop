@@ -528,31 +528,10 @@ func (r *Recorder) closeInternal() {
 	r.closed = true
 	var footer *diskRecord
 	if r.failure == nil {
-		if err := r.startLocked(); err != nil {
-			r.failLocked(err)
-		} else {
-			now, nowErr := r.now()
-			if nowErr != nil {
-				r.failLocked(nowErr)
-			} else {
-				candidate := diskRecord{
-					Version:    FormatVersion,
-					RecordType: "footer",
-					RecordedAt: now,
-					EventCount: r.count,
-				}
-				if err := r.writeLocked(&candidate); err != nil {
-					r.failLocked(err)
-				} else {
-					footer = &candidate
-					r.publishAnchorLocked(candidate)
-					if err := r.flushAndSync(); err != nil {
-						r.failLocked(err)
-					} else if r.syncCapable() {
-						r.durableCount = r.count
-					}
-				}
-			}
+		var err error
+		footer, err = r.writeFooterLocked()
+		if err != nil {
+			r.rememberFailureLocked(err)
 		}
 	}
 	anchors := r.anchors
@@ -575,6 +554,30 @@ func (r *Recorder) closeInternal() {
 	}
 	r.clearKeyMaterialLocked()
 	r.closeErr = result
+}
+
+// writeFooterLocked returns a written footer even if the final Sync fails.
+// Close must still compare the last witness receipt with the published head.
+func (r *Recorder) writeFooterLocked() (*diskRecord, error) {
+	if err := r.startLocked(); err != nil {
+		return nil, err
+	}
+	now, err := r.now()
+	if err != nil {
+		return nil, err
+	}
+	footer := diskRecord{Version: FormatVersion, RecordType: "footer", RecordedAt: now, EventCount: r.count}
+	if err := r.writeLocked(&footer); err != nil {
+		return nil, err
+	}
+	r.publishAnchorLocked(footer)
+	if err := r.flushAndSync(); err != nil {
+		return &footer, err
+	}
+	if r.syncCapable() {
+		r.durableCount = r.count
+	}
+	return &footer, nil
 }
 
 func (r *Recorder) startLocked() error {
@@ -725,11 +728,15 @@ func (r *Recorder) writeLocked(record *diskRecord) (err error) {
 	return nil
 }
 
-func (r *Recorder) failLocked(err error) error {
+func (r *Recorder) rememberFailureLocked(err error) {
 	if r.failure == nil {
 		r.failure = err
 	}
 	r.clearKeyMaterialLocked()
+}
+
+func (r *Recorder) failLocked(err error) error {
+	r.rememberFailureLocked(err)
 	return errors.Join(ErrFailed, r.failure)
 }
 

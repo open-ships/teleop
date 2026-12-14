@@ -37,7 +37,7 @@ type incidentReport struct {
 	Error                  string                      `json:"error,omitempty"`
 }
 
-func run(args []string, output, diagnostics io.Writer) error {
+func run(args []string, output, diagnostics io.Writer) (result error) {
 	flags := flag.NewFlagSet("teleop-verify", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
 	keyPath := flags.String("key", "", "independently obtained Ed25519 public key file (hex)")
@@ -81,7 +81,7 @@ func run(args []string, output, diagnostics io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+	defer func() { result = errors.Join(result, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
 		return err
@@ -98,7 +98,7 @@ func run(args []string, output, diagnostics io.Writer) error {
 		if err != nil {
 			return err
 		}
-		defer func() { _ = spool.Close(); _ = os.Remove(spool.Name()) }()
+		defer func() { result = errors.Join(result, spool.Close(), os.Remove(spool.Name())) }()
 	}
 	report := incidentReport{EventKinds: make(map[teleop.EventKind]uint64)}
 	var eventEncoder *json.Encoder
@@ -151,12 +151,12 @@ func run(args []string, output, diagnostics io.Writer) error {
 
 // Witnesses are JSON Lines. Decode one bounded head at a time, keeping
 // only the typed checkpoints needed for matching against the evidence.
-func readWitnesses(path string, maximum int64) ([]audit.Checkpoint, error) {
+func readWitnesses(path string, maximum int64) (witnesses []audit.Checkpoint, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -168,7 +168,6 @@ func readWitnesses(path string, maximum int64) ([]audit.Checkpoint, error) {
 	limited := &io.LimitedReader{R: f, N: maximum + 1}
 	scanner := bufio.NewScanner(limited)
 	scanner.Buffer(nil, maxHead+2) // allow CRLF
-	var witnesses []audit.Checkpoint
 	for line := 1; scanner.Scan(); line++ {
 		if limited.N == 0 {
 			return nil, errors.New("witnesses exceed -max-witness-bytes")
@@ -205,12 +204,12 @@ func decodeWitness(data []byte, maximum int) (audit.Checkpoint, error) {
 	return head, err
 }
 
-func readBoundedFile(path string, maximum int64) ([]byte, error) {
+func readBoundedFile(path string, maximum int64) (data []byte, result error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { result = errors.Join(result, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
@@ -218,7 +217,7 @@ func readBoundedFile(path string, maximum int64) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("key and witness inputs must be regular files")
 	}
-	data, err := io.ReadAll(io.LimitReader(file, maximum+1))
+	data, err = io.ReadAll(io.LimitReader(file, maximum+1))
 	if err != nil {
 		return nil, err
 	}

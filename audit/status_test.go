@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/open-ships/teleop/internal/testutil"
 )
 
 // The sync method succeeds immediately to isolate the counters in this test.
@@ -21,7 +23,7 @@ func TestConcurrentWitnessNeverExceedsAdmissionOrSync(t *testing.T) {
 	done := make(chan struct{})
 	bad := make(chan EvidenceStatus, 1)
 	r := NewRecorder(snapshotSyncWriter{}, WithAnchor(AnchorFunc(func(context.Context, Checkpoint) error { return nil })), WithCheckpoints(0, 1), func(o *Options) { o.AnchorQueue = 512 })
-	defer r.Close()
+	defer testutil.Close(t, r)
 	var readers sync.WaitGroup
 	for range 6 {
 		readers.Go(func() {
@@ -92,5 +94,33 @@ func TestWitnessWaitCancellationDuringLocalWrite(t *testing.T) {
 	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type failingFinalSync struct {
+	snapshotSyncWriter
+	err error
+}
+
+func (w failingFinalSync) Sync() error { return w.err }
+
+func TestWitnessedFooterCannotMaskFinalSyncFailure(t *testing.T) {
+	_, key, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault := errors.New("failed final sync")
+	r := NewRecorder(failingFinalSync{err: fault}, WithSigner(key), WithFlushEveryEvent(false),
+		WithRequiredWitness(true), WithCheckpoints(0, 0),
+		WithAnchor(AnchorFunc(func(context.Context, Checkpoint) error { return nil })))
+	if err := r.Record(t.Context(), testButtonEvent(1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); !errors.Is(err, fault) || !errors.Is(err, ErrFailed) || errors.Is(err, ErrWitnessRequired) {
+		t.Fatalf("Close should report only local durability failure, got %v", err)
+	}
+	status := r.EvidenceStatus()
+	if !status.Closed || !errors.Is(status.Err, fault) || status.LocallyDurableEvents != 0 || status.WitnessedEvents != 1 || status.LastWitness == nil || status.LastWitness.Checkpoint.RecordType != "footer" {
+		t.Fatalf("inconsistent final status: %+v", status)
 	}
 }

@@ -157,7 +157,9 @@ func (r *Recorder) runCheckpointTimer(
 				}
 				if reason != "" {
 					if err := r.checkpointLocked(reason); err != nil {
-						r.failLocked(err)
+						// This timer has no caller. Surface the sticky error through
+						// EvidenceStatus, the next operation and Close.
+						r.rememberFailureLocked(err)
 					}
 				}
 			}
