@@ -72,8 +72,7 @@ func joystickOEM(slot uint32, caps joystickCaps) string {
 			continue
 		}
 		oem, _, err := key.GetStringValue(fmt.Sprintf("Joystick%dOEMName", slot+1))
-		key.Close()
-		if err != nil {
+		if closeErr := key.Close(); err != nil || closeErr != nil {
 			continue
 		}
 		for _, oemRoot := range []registry.Key{registry.LOCAL_MACHINE, registry.CURRENT_USER} {
@@ -82,8 +81,7 @@ func joystickOEM(slot uint32, caps joystickCaps) string {
 				continue
 			}
 			name, _, err := key.GetStringValue("OEMName")
-			key.Close()
-			if err == nil && name != "" {
+			if closeErr := key.Close(); err == nil && closeErr == nil && name != "" {
 				return name
 			}
 		}

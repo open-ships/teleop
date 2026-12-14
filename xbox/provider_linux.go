@@ -188,10 +188,8 @@ func inspectLinuxDevice(path string) (teleop.Descriptor, bool, error) {
 	if err != nil {
 		return teleop.Descriptor{}, false, err
 	}
-	defer file.Close()
-
 	device, xboxDevice, err := inspectLinuxFile(file)
-	return device.descriptor, xboxDevice, err
+	return device.descriptor, xboxDevice, errors.Join(err, file.Close())
 }
 
 type linuxDevice struct {
@@ -334,15 +332,13 @@ func openPlatform(ctx context.Context, id teleop.DeviceID) (teleop.InputSource, 
 		return linuxProbeAttachment(file)
 	}
 	if err := source.resync(); err != nil {
-		file.Close()
-		return nil, err
+		return nil, errors.Join(err, file.Close())
 	}
 	// Establish the capability before ingest begins. A busy controller may keep
 	// poll continuously readable and therefore never reach the timeout branch
 	// that performs periodic silence probes.
 	if err := source.checkEvdevAttachment(); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("initial evdev attachment probe: %w", err)
+		return nil, errors.Join(fmt.Errorf("initial evdev attachment probe: %w", err), file.Close())
 	}
 	return source, nil
 }
