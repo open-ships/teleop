@@ -16,6 +16,8 @@ import (
 
 const (
 	maxRecentEvents      = 64
+	maxFrameEvents       = 256
+	inputFrameInterval   = time.Second / 60
 	rumbleIntensitySteps = 10
 	rumbleIntervalSteps  = 10
 	rumbleIntervalStep   = time.Second
@@ -50,9 +52,10 @@ var (
 			Foreground(lipgloss.BrightRed)
 )
 
-type controllerEventMsg struct {
-	event teleop.Event
-	state teleop.State
+type controllerFrameMsg struct {
+	events []teleop.Event
+	state  teleop.State
+	endErr error
 }
 
 type controllerStreamEndedMsg struct {
@@ -153,7 +156,7 @@ func newMonitorModel(
 }
 
 func (m *monitorModel) Init() tea.Cmd {
-	return m.waitForEvent()
+	return m.readFrame(time.Time{})
 }
 
 func (m *monitorModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
@@ -183,9 +186,14 @@ func (m *monitorModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = message.Width
 		m.height = message.Height
-	case controllerEventMsg:
-		m.addEvent(message.event, message.state)
-		return m, m.waitForEvent()
+	case controllerFrameMsg:
+		for _, event := range message.events {
+			m.addEvent(event, message.state)
+		}
+		if message.endErr != nil {
+			return m, func() tea.Msg { return controllerStreamEndedMsg{err: message.endErr} }
+		}
+		return m, m.readFrame(time.Now().Add(inputFrameInterval))
 	case rumbleSetMsg:
 		m.rumblePending = false
 		if message.err != nil {
@@ -236,17 +244,50 @@ func (m *monitorModel) View() tea.View {
 	return view
 }
 
-func (m *monitorModel) waitForEvent() tea.Cmd {
+// Wait for the first event while idle. During bursts, read one bounded
+// batch per display interval. Key and haptic messages run independently.
+// The JSON subscriber and audit sinks never go through this path.
+func (m *monitorModel) readFrame(next time.Time) tea.Cmd {
 	return func() tea.Msg {
-		event, err := m.subscription.Next(m.ctx)
+		first, err := m.subscription.Next(m.ctx)
 		if err != nil {
 			return controllerStreamEndedMsg{err: err}
 		}
-		return controllerEventMsg{
-			event: event,
-			state: m.controller.Snapshot(),
+		frame := controllerFrameMsg{events: []teleop.Event{first}}
+		if time.Now().Before(next) && !urgentEvent(first) {
+			ctx, cancel := context.WithDeadline(m.ctx, next)
+			defer cancel()
+			for len(frame.events) < maxFrameEvents {
+				event, err := m.subscription.Next(ctx)
+				if err != nil {
+					if !errors.Is(err, context.DeadlineExceeded) || m.ctx.Err() != nil {
+						frame.endErr = err
+					}
+					break
+				}
+				frame.events = append(frame.events, event)
+				if urgentEvent(event) {
+					break
+				}
+			}
+			if len(frame.events) == maxFrameEvents && !urgentEvent(frame.events[len(frame.events)-1]) {
+				select {
+				case <-ctx.Done():
+				case <-m.controller.Done():
+				}
+			}
 		}
+		frame.state = m.controller.Snapshot()
+		return frame
 	}
+}
+
+func urgentEvent(event teleop.Event) bool {
+	switch event.Kind() {
+	case teleop.EventGap, teleop.EventError, teleop.EventConnection:
+		return true
+	}
+	return false
 }
 
 func (m *monitorModel) toggleRumble() tea.Cmd {
@@ -489,9 +530,10 @@ func (m *monitorModel) render() string {
 	}
 	contentWidth := max(30, width-2)
 
+	dropped := m.subscription.Stats().Dropped
 	footer := m.renderFooter(contentWidth)
 	parts := []string{
-		m.renderHeader(contentWidth),
+		m.renderHeader(contentWidth, dropped),
 		m.renderHaptics(contentWidth),
 	}
 	if m.lastGap != "" {
@@ -514,7 +556,7 @@ func (m *monitorModel) render() string {
 		eventWidth := contentWidth - stateWidth - 3
 		state := m.renderState(stateWidth)
 		eventLines := max(5, height-occupiedHeight-2)
-		events := m.renderEvents(eventWidth, eventLines)
+		events := m.renderEvents(eventWidth, eventLines, dropped)
 		separatorHeight := max(lipgloss.Height(state), lipgloss.Height(events))
 		separator := mutedStyle.Render(
 			strings.TrimSuffix(strings.Repeat(" │ \n", separatorHeight), "\n"),
@@ -529,7 +571,7 @@ func (m *monitorModel) render() string {
 		parts = append(
 			parts,
 			state,
-			m.renderEvents(contentWidth, eventLines),
+			m.renderEvents(contentWidth, eventLines, dropped),
 		)
 	}
 
@@ -543,12 +585,21 @@ func (m *monitorModel) render() string {
 		Render(content)
 }
 
-func (m *monitorModel) renderHeader(width int) string {
+func (m *monitorModel) renderHeader(width int, dropped uint64) string {
 	status := liveStyle.Render("● LIVE")
 	if m.auditPath != "" {
 		status += "  " + recordingStyle.Render("● REC")
 	}
 	title := accentStyle.Render("TELEOP MONITOR")
+	// The event panel may be clipped entirely on short terminals.
+	if dropped > 0 {
+		warning := errorStyle.Render(fmt.Sprintf("%d display drops", dropped))
+		if lipgloss.Width(title)+lipgloss.Width(status)+lipgloss.Width(warning)+4 > width {
+			title = warning
+		} else {
+			status = warning + "  " + status
+		}
+	}
 
 	deviceName := terminalText(m.descriptor.Name)
 	if deviceName == "" {
@@ -821,12 +872,15 @@ func (m *monitorModel) supports(id teleop.ControlID) bool {
 	return len(m.descriptor.Capability.Controls) == 0 || m.descriptor.Capability.Supports(id)
 }
 
-func (m *monitorModel) renderEvents(width, limit int) string {
+func (m *monitorModel) renderEvents(width, limit int, dropped uint64) string {
 	counts := fmt.Sprintf(
 		"%d received · %d observations",
 		m.eventCount,
 		m.observations,
 	)
+	if dropped > 0 {
+		counts = fmt.Sprintf("%d display drops · %s", dropped, counts)
+	}
 	lines := []string{
 		sectionHeader("EVENT STREAM", width),
 		mutedStyle.MaxWidth(width).Render(counts),

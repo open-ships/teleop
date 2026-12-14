@@ -12,13 +12,14 @@ import (
 
 func TestDomainNeutralNamesPreserveCompatibility(t *testing.T) {
 	command := safety.Command{Name: "player.move", Payload: []float64{0.2, 0.3}}
-	var legacy safety.VesselCommand = command
-	var current safety.Command = legacy
-	_ = safety.ApplyRequest{Intent: legacy}
+	// Assign in both directions to preserve the v1 type aliases.
+	roundTripCommand := func(legacy safety.VesselCommand) safety.Command { return legacy }
+	current := roundTripCommand(command)
+	_ = safety.ApplyRequest{Intent: current}
 	_ = safety.AuthorityConfig{EngineeredSafeState: current}
 	profile := safety.DefaultStrictConfig(teleop.ButtonBumperRight)
-	var old safety.MaritimeConfig = profile
-	var strict safety.StrictConfig = old
+	roundTripProfile := func(old safety.MaritimeConfig) safety.StrictConfig { return old }
+	strict := roundTripProfile(profile)
 	if strict != safety.DefaultMaritimeConfig(teleop.ButtonBumperRight) ||
 		safety.DefaultStrictLoopWatchdog != safety.DefaultMaritimeLoopWatchdog {
 		t.Fatal("compatibility preset differs from strict defaults")

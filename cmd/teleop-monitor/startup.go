@@ -56,7 +56,13 @@ func (s mappingStore) load() ([]generic.Mapping, error) {
 	if err != nil {
 		return nil, err
 	}
-	var mappings []generic.Mapping
+	type cached struct {
+		name     string
+		mapping  generic.Mapping
+		conflict bool
+	}
+	var entriesByIdentity []cached
+	byKey := make(map[string]int)
 	var loadErr error
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
@@ -67,10 +73,44 @@ func (s mappingStore) load() ([]generic.Mapping, error) {
 			loadErr = errors.Join(loadErr, fmt.Errorf("%s: %w", entry.Name(), err))
 			continue
 		}
-		mappings = replaceMapping(mappings, mapping)
+		key := mappingKey(mapping)
+		if index, ok := byKey[key]; ok {
+			earlier := &entriesByIdentity[index]
+			if !sameBindings(earlier.mapping.Bindings, mapping.Bindings) {
+				earlier.conflict = true
+				loadErr = errors.Join(loadErr, fmt.Errorf("conflicting saved mappings %q and %q for %s", earlier.name, entry.Name(), mapping.Match.Name))
+			}
+			continue
+		}
+		byKey[key] = len(entriesByIdentity)
+		entriesByIdentity = append(entriesByIdentity, cached{name: entry.Name(), mapping: mapping})
+	}
+	var mappings []generic.Mapping
+	for _, entry := range entriesByIdentity {
+		if !entry.conflict {
+			mappings = append(mappings, entry.mapping)
+		}
 	}
 	return mappings, loadErr
 }
+
+// Loading verified that each control occurs once. File order is immaterial.
+func sameBindings(left, right []generic.Binding) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	byControl := make(map[teleop.ControlID]generic.Binding, len(left))
+	for _, b := range left {
+		byControl[b.Control] = b
+	}
+	for _, b := range right {
+		if byControl[b.Control] != b {
+			return false
+		}
+	}
+	return true
+}
+
 func (s mappingStore) save(mapping generic.Mapping) error {
 	if s.directory == "" {
 		return errors.New("user configuration directory is unavailable")
@@ -78,26 +118,17 @@ func (s mappingStore) save(mapping generic.Mapping) error {
 	if err := os.MkdirAll(s.directory, 0o700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(s.directory, ".mapping-*")
+	temp, err := stageMapping(s.directory, ".mapping-*", mapping)
 	if err != nil {
 		return err
 	}
-	temp := file.Name()
-	defer os.Remove(temp)
-	if err := generic.SaveMapping(file, mapping); err != nil {
-		_ = file.Close()
-		return err
+	// Replace only the cache entry for this device identity.
+	if err := os.Rename(temp, filepath.Join(s.directory, mappingKey(mapping)+".json")); err != nil {
+		return errors.Join(err, os.Remove(temp))
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	// Only this identity's cache entry is replaced; other pads retain their maps.
-	return os.Rename(temp, filepath.Join(s.directory, mappingKey(mapping)+".json"))
+	return nil
 }
+
 func replaceMapping(mappings []generic.Mapping, mapping generic.Mapping) []generic.Mapping {
 	key := mappingKey(mapping)
 	result := make([]generic.Mapping, 0, len(mappings)+1)
@@ -124,16 +155,22 @@ func chooseController(ctx context.Context, devices []teleop.Descriptor, id teleo
 	if !ok {
 		reader = bufio.NewReader(input)
 	}
-	fmt.Fprintln(output, "Choose a controller:")
+	if _, err := fmt.Fprintln(output, "Choose a controller:"); err != nil {
+		return teleop.Descriptor{}, err
+	}
 	for index, device := range devices {
 		status := "ready"
 		if device.Properties["mapping_status"] == "required" {
 			status = "needs mapping"
 		}
-		fmt.Fprintf(output, "  %d. %s (%s, %s)\n     %s\n", index+1, terminalText(device.Name), terminalText(string(device.Type)), status, terminalText(string(device.ID)))
+		if _, err := fmt.Fprintf(output, "  %d. %s (%s, %s)\n     %s\n", index+1, terminalText(device.Name), terminalText(string(device.Type)), status, terminalText(string(device.ID))); err != nil {
+			return teleop.Descriptor{}, err
+		}
 	}
 	for {
-		fmt.Fprint(output, "Controller number (q to quit): ")
+		if _, err := fmt.Fprint(output, "Controller number (q to quit): "); err != nil {
+			return teleop.Descriptor{}, err
+		}
 		line, err := readSetupLine(ctx, reader)
 		if err != nil {
 			return teleop.Descriptor{}, err
@@ -146,7 +183,9 @@ func chooseController(ctx context.Context, devices []teleop.Descriptor, id teleo
 		if err == nil && index >= 1 && index <= len(devices) {
 			return devices[index-1], nil
 		}
-		fmt.Fprintf(output, "Enter a number from 1 to %d.\n", len(devices))
+		if _, err := fmt.Fprintf(output, "Enter a number from 1 to %d.\n", len(devices)); err != nil {
+			return teleop.Descriptor{}, err
+		}
 	}
 }
 
@@ -159,16 +198,24 @@ func prepareGenericMapping(ctx context.Context, provider rawControllerOpener, de
 	if !interactive {
 		return nil, fmt.Errorf("%w: open teleop-monitor in an interactive terminal and select %q to map it, or supply --mapping", generic.ErrMappingRequired, device.Name)
 	}
-	fmt.Fprintln(output, "Let's map this controller before opening the monitor.")
+	if _, err := fmt.Fprintln(output, "Let's map this controller before opening the monitor."); err != nil {
+		return nil, err
+	}
 	mapping, err := mapController(ctx, provider, profile, device.ID, input, output)
 	if err != nil {
 		return nil, err
 	}
 	if err := store.save(mapping); err != nil {
-		fmt.Fprintf(output, "Mapping is ready for this session, but could not be saved: %s\n", terminalText(err.Error()))
+		if _, err := fmt.Fprintf(output, "Mapping is ready for this session, but could not be saved: %s\n", terminalText(err.Error())); err != nil {
+			return nil, err
+		}
 	} else {
-		fmt.Fprintln(output, "Mapping saved for this controller. It will be loaded automatically next time.")
+		if _, err := fmt.Fprintln(output, "Mapping saved for this controller. It will be loaded automatically next time."); err != nil {
+			return nil, err
+		}
 	}
-	fmt.Fprintln(output, "Opening monitor…")
+	if _, err := fmt.Fprintln(output, "Opening monitor…"); err != nil {
+		return nil, err
+	}
 	return &mapping, nil
 }

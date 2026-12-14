@@ -176,9 +176,29 @@ func consistencyPath(first uint64, leaves [][]byte, complete bool) [][]byte {
 	return append(consistencyPath(first-split, leaves[split:], false), Root(leaves[:split]))
 }
 
+func validateProofHashes(left, right []byte, proof [][]byte) error {
+	if len(left) != HashSize || len(right) != HashSize {
+		return fmt.Errorf("%w: expected %d-byte hashes", ErrProof, HashSize)
+	}
+	// A uint64 tree size has at most 64 levels. A consistency path may
+	// also carry the first subtree root.
+	if len(proof) > 65 {
+		return fmt.Errorf("%w: path is too long", ErrProof)
+	}
+	for index, sibling := range proof {
+		if len(sibling) != HashSize {
+			return fmt.Errorf("%w: path hash %d is %d bytes, want %d", ErrProof, index, len(sibling), HashSize)
+		}
+	}
+	return nil
+}
+
 // VerifyInclusion checks an audit path against a tree head, following the
 // algorithm in RFC 6962 section 2.1.1.
 func VerifyInclusion(index, size uint64, leaf, root []byte, proof [][]byte) error {
+	if err := validateProofHashes(leaf, root, proof); err != nil {
+		return err
+	}
 	if index >= size {
 		return fmt.Errorf("%w: leaf %d is outside a tree of %d", ErrProof, index, size)
 	}
@@ -213,6 +233,9 @@ func VerifyInclusion(index, size uint64, leaf, root []byte, proof [][]byte) erro
 // VerifyConsistency checks that the tree head at size second extends the tree
 // head at size first, following RFC 6962 section 2.1.2.
 func VerifyConsistency(first, second uint64, firstRoot, secondRoot []byte, proof [][]byte) error {
+	if err := validateProofHashes(firstRoot, secondRoot, proof); err != nil {
+		return err
+	}
 	if first > second {
 		return fmt.Errorf("%w: tree shrank from %d to %d", ErrProof, first, second)
 	}

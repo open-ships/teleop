@@ -14,6 +14,7 @@ import (
 	actions "github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/assured"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 )
 
@@ -79,7 +80,7 @@ func testSessionSafetyContext(t *testing.T, action safety.LifecycleAction, expir
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer testutil.Close(t, sub)
 	state := teleop.State{}
 	state.SetButton(teleop.ButtonBumperRight, true)
 	if err := source.Push(t.Context(), state); err != nil {

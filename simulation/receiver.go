@@ -234,10 +234,12 @@ func (r *Receiver) Actuator(key ed25519.PrivateKey) (safety.Actuator, error) {
 	}
 	key = slices.Clone(key)
 	return safety.ActuatorFunc(func(ctx context.Context, command safety.ActuatorCommand) (safety.ActuatorReceipt, error) {
-		grant, ok := policy.GrantFromContext(ctx)
 		var credential *policy.SignedGrant
-		if ok {
-			credential = &grant
+		// Fallback authenticates the sender without serializing live credentials.
+		if !command.Fallback {
+			if grant, ok := policy.GrantFromContext(ctx); ok {
+				credential = &grant
+			}
 		}
 		message, err := SignCommand(key, r.epoch, command, credential)
 		if err != nil {

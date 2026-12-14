@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -173,5 +174,23 @@ func TestConsistencyProofRejectsTruncation(t *testing.T) {
 	err := VerifyConsistency(20, 8, Root(leaves), Root(leaves[:8]), nil)
 	if err == nil {
 		t.Fatal("a shrinking tree must not verify")
+	}
+}
+
+func TestProofRejectsMalformedHashes(t *testing.T) {
+	leaf := HashLeaf([]byte("event"))
+	for _, n := range []int{0, 1, HashSize - 1, HashSize + 1} {
+		malformed := make([]byte, n)
+		root := hashNode(leaf, malformed)
+		for path, err := range map[string]error{
+			"single leaf":         VerifyInclusion(0, 1, malformed, malformed, nil),
+			"equal roots":         VerifyConsistency(3, 3, malformed, malformed, nil),
+			"inclusion sibling":   VerifyInclusion(0, 2, leaf, root, [][]byte{malformed}),
+			"consistency sibling": VerifyConsistency(1, 2, leaf, root, [][]byte{malformed}),
+		} {
+			if !errors.Is(err, ErrProof) {
+				t.Errorf("%s length %d: %v", path, n, err)
+			}
+		}
 	}
 }

@@ -700,15 +700,11 @@ func (g *Guard) sampleLocked() inputSample {
 		sample.reasons = append(sample.reasons, ReasonSourceError)
 	}
 	if g.options.strict {
+		transportAge, verified := meta.IndependentTransportAge(now)
 		switch {
-		case !meta.TransportSilenceVerifiable:
+		case !verified:
 			sample.reasons = append(sample.reasons, ReasonTransportUnverifiable)
-		case meta.TransportCheckSequence == 0:
-			sample.reasons = append(sample.reasons, ReasonTransportUnverifiable)
-		case meta.LastTransportCheckMonotonic < 0 ||
-			meta.LastTransportCheckMonotonic > now:
-			sample.reasons = append(sample.reasons, ReasonTransportUnverifiable)
-		case now-meta.LastTransportCheckMonotonic >= g.options.transportTimeout:
+		case transportAge >= g.options.transportTimeout:
 			sample.reasons = append(sample.reasons, ReasonTransportTimeout)
 		}
 	}

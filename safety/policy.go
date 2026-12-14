@@ -24,35 +24,35 @@ type PolicyRequest struct {
 	PreviouslyAppliedAt time.Time
 }
 
-func (authority *Authority) evaluatePolicy(ctx context.Context, requested EncodedCommand, input Decision) (PolicyDecision, error) {
+func (authority *Authority) evaluatePolicy(ctx context.Context, requested EncodedCommand, input Decision) (PolicyDecision, time.Duration, error) {
 	now, err := authority.currentTime(ctx)
 	if err != nil {
-		return PolicyDecision{}, errors.Join(ErrCommandPolicy, err)
+		return PolicyDecision{}, 0, errors.Join(ErrCommandPolicy, err)
 	}
-	if !authority.previousLiveExpiry.IsZero() && !now.Before(authority.previousLiveExpiry) {
+	if authority.baseline.expired(now) {
 		// Receiver expiry may have changed output to its safe state. Do not
 		// invent feedback: a new acknowledged fallback must establish baseline.
-		authority.previousApplied = nil
-		authority.previouslyAppliedAt = time.Time{}
+		authority.baseline = acknowledgedBaseline{}
+		return PolicyDecision{}, 0, fmt.Errorf("%w: previous command lease expired", ErrCommandPolicy)
 	}
 	decision, err := callCommandPolicy(ctx, authority.policy, authority.policyCall, PolicyRequest{
 		ControllerSession: authority.session, EvaluatedAt: now, Command: requested,
-		Input: input, PreviousApplied: authority.previousApplied, PreviouslyAppliedAt: authority.previouslyAppliedAt,
+		Input: input, PreviousApplied: authority.baseline.command, PreviouslyAppliedAt: authority.baseline.appliedAt,
 	})
 	if err != nil {
 		decision.Permit = false
-		return decision, errors.Join(ErrCommandPolicy, err)
+		return decision, 0, errors.Join(ErrCommandPolicy, err)
 	}
 	now, err = authority.currentTime(ctx)
 	if err != nil {
 		decision.Permit = false
-		return decision, errors.Join(ErrCommandPolicy, err)
+		return decision, 0, errors.Join(ErrCommandPolicy, err)
 	}
 	if !decision.Permit || decision.PolicyID == "" || decision.Subject == "" || decision.Authorization == "" || !decision.ExpiresAt.After(now) {
 		decision.Permit = false
-		return decision, fmt.Errorf("%w: missing permission, identity or unexpired grant", ErrCommandPolicy)
+		return decision, 0, fmt.Errorf("%w: missing permission, identity or unexpired grant", ErrCommandPolicy)
 	}
-	return decision, nil
+	return decision, decision.ExpiresAt.Sub(now), nil
 }
 
 func (authority *Authority) recordPolicyDecision(ctx context.Context, input Decision, causes []teleop.EventID, requested EncodedCommand, policy PolicyDecision, detail string) (EvidenceID, error) {
@@ -126,12 +126,15 @@ func callCommandPolicy(ctx context.Context, policy CommandPolicy, gate chan stru
 		value := outcome{}
 		defer func() {
 			if panicValue := recover(); panicValue != nil {
-				value.err = fmt.Errorf("%w: command policy: %v", teleop.ErrCallbackPanic, panicValue)
+				value.err = fmt.Errorf("%w: command policy", teleop.ErrCallbackPanic)
 			}
 			releaseCallbackGate(gate)
 			result <- value
 		}()
 		value.decision, value.err = policy.Evaluate(ctx, request.Clone())
+		if value.err != nil {
+			value.err = &callbackFailure{detail: "command policy evaluation failed", cause: value.err}
+		}
 		value.decision = value.decision.Clone()
 	}()
 	select {

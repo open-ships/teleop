@@ -33,6 +33,9 @@ compatibility commitment. Validate backend mappings on the exact controller,
 OS/driver, and radio combination; physical actuation additionally requires
 validation of the receiving system.
 
+If you maintain custom sources, mappings or verification tools, see the
+[v1.2 migration notes](docs/v1.2.md).
+
 ## Features
 
 - Controller-neutral `GameController`, `Provider`, `State`, and `Event` APIs
@@ -241,8 +244,16 @@ Each call to `Subscribe` creates an independent bounded queue:
 - `DeliveryLatest` clears the queued backlog when full and retains the newest
   event. Use it for monitors and other snapshot-oriented consumers.
 
-The default buffer is 1024 events. Choose a buffer based on the consumer's
-worst-case latency and always handle the subscription's terminal error.
+The default buffer is 1024 events. Budget for the longest reader pause and up
+to three events replayed at subscription time (connection, capabilities and
+latest observation). These count toward the limit. A lossless reader drains
+the accepted prefix before `Next` returns `teleop.ErrSubscriptionOverflow`.
+`Stats().Dropped` includes the first rejected event.
+
+Use `teleop.WithDeferredStart()` and subscribe before any operation that starts
+ingestion when you need the first button edge. The default opens eagerly.
+[Runnable examples](example_test.go) cover startup, recording an inhibited
+action and a late lossless reader with an undersized buffer.
 
 ## Gestures and actions
 
@@ -270,6 +281,15 @@ controller, err := provider.Open(
 `HoldMinimum` produces neither a tap nor a hold and clears the pending
 double-tap sequence. A hold takes precedence when both limits are equal.
 Gesture configuration rejects non-finite thresholds and hysteresis.
+Use [`gesture.NewChecked`](gesture/example_test.go) and
+[`action.NewChecked`](action/example_test.go) when loading settings at runtime.
+Both return validation errors. The `New` constructors still panic on invalid
+programmer-supplied settings.
+
+Queued input takes precedence over timer advancement. A synthetic reset cancels
+pending taps and closes active holds and chords with synthetic endings. Check
+`Header.Synthetic` when handling a release or an ending. A mapped action
+represents input. The application decides whether to allow it.
 
 Controller-backed gesture durations use session-relative monotonic time, so
 wall-clock corrections do not turn a short press into a hold. Standalone
@@ -293,7 +313,8 @@ err := controller.RecordCommand(ctx, teleop.Command{
 
 `RecordCommand` admits to its queue without waiting for space or sink callbacks.
 It serializes the payload synchronously, so custom JSON serialization must
-bound its own work. `teleop.ErrPipelineOverflow` means the
+bound its own work. Cancellation during encoding prevents admission when
+observed at the final queue check. `teleop.ErrPipelineOverflow` means the
 command could not be admitted to the bounded audit pipeline and should be
 treated as a safety fault.
 
@@ -451,6 +472,10 @@ and `teleop.WithReplayBackpressure()` so ingestion waits for bounded queue space
 The latter is for pausable replay input; live inputs retain fail-fast overflow
 detection, and Assured pipeline attestation rejects replay backpressure.
 
+`audit.Observations` leaves the terminal reset to replay EOF. Check for a
+`*audit.ReplayFaultError` before using a recovered prefix. To inspect recorded
+resets and derived events exactly, use `audit.Events`.
+
 Known backend loss is published as `GapEvent`. Recorder failures stop the
 controller pipeline, and lossless subscriber overflow is explicit. See
 [the audit guide](docs/audit.md) for the full guarantee boundary and replay
@@ -529,10 +554,11 @@ Transport Health is independent of input changes, so a steady held command can
 remain valid only while the backend keeps confirming its documented
 OS/framework connection condition. This does not establish fresh physical or
 radio responsiveness.
-Missing, stale, regressing, timestamp-less, or disconnected health fails
-closed. Invalid analog input neutralizes the entire observation; gaps, source
-errors, synthetic state, a stalled loop, defeated dead-man, and emergency stop
-also inhibit and latch.
+Both startup and strict authorization require a fresh, completed independent
+check. Reports alone cannot extend it. Missing, stale, regressing, timestamp-less,
+or disconnected health fails closed. Invalid analog input neutralizes the
+entire observation. Gaps, source errors, synthetic state, a stalled loop,
+defeated dead-man and emergency stop also inhibit and latch.
 
 The receiver must reject expired or out-of-order leases, enforce independent
 hard command/mode limits, and enter its safe state without this process. An
@@ -585,10 +611,13 @@ The monitor flag creates a local unkeyed integrity log for diagnostics; it is
 not an Assured Session and does not provide origin authentication or external
 witnessing.
 
-The interactive TUI uses latest-value delivery and reports any coalesced
-events, keeping the recent canonical event list responsive. Use `--device ID`
-to select a controller. To losslessly stream every published event, including
-raw observations, as JSON Lines:
+The interactive TUI groups ordinary input for display at up to 60 frames per
+second. Gaps, errors and connection changes can end a batch early.
+It shows the cumulative drop count from its latest-value subscription, even
+in compact layouts. JSON output uses a separate lossless subscription and
+reports overflow as an error. Use `--device ID` to select a controller.
+Stream every published event, including raw observations, as JSON Lines
+with `--json`.
 
 ```sh
 go run ./cmd/teleop-monitor --json

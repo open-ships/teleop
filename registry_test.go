@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 var errDiscovery = errors.New("discovery failed")
@@ -60,5 +61,29 @@ func TestZeroRegistryCanRegisterAndOpen(t *testing.T) {
 	registry.Register(provider)
 	if _, err := registry.Open(context.Background(), "working", "working:0"); !errors.Is(err, ErrUnsupported) {
 		t.Fatalf("Open error = %v, want provider error", err)
+	}
+}
+
+type reentrantProvider struct {
+	registryTestProvider
+	registry *Registry
+}
+
+func (p reentrantProvider) Type() ControllerType {
+	_, _ = p.registry.Discover(context.Background())
+	return "reentrant"
+}
+
+func TestRegisterAllowsReentrantProviderType(t *testing.T) {
+	r := NewRegistry()
+	done := make(chan struct{})
+	go func() {
+		r.Register(reentrantProvider{registry: r})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("provider callback blocked behind registry lock")
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 )
 
 func TestLinuxInputEventMatchesKernelABI(t *testing.T) {
@@ -100,15 +101,21 @@ func TestLinuxEventMapping(t *testing.T) {
 			absHat0X: {Minimum: -1, Maximum: 1},
 		},
 	}
-	source.apply(linuxInputEvent{Type: evKey, Code: btnSouth, Value: 1})
-	source.apply(linuxInputEvent{Type: evKey, Code: btnNorth, Value: 1})
-	source.apply(linuxInputEvent{Type: evKey, Code: btnWest, Value: 1})
-	source.apply(linuxInputEvent{Type: evKey, Code: keyRecord, Value: 1})
-	source.apply(linuxInputEvent{Type: evKey, Code: btnGripLeft, Value: 1})
-	source.apply(linuxInputEvent{Type: evAbs, Code: absX, Value: 32767})
-	source.apply(linuxInputEvent{Type: evAbs, Code: absY, Value: -32768})
-	source.apply(linuxInputEvent{Type: evAbs, Code: absZ, Value: 1023})
-	source.apply(linuxInputEvent{Type: evAbs, Code: absHat0X, Value: -1})
+	for _, event := range []linuxInputEvent{
+		{Type: evKey, Code: btnSouth, Value: 1},
+		{Type: evKey, Code: btnNorth, Value: 1},
+		{Type: evKey, Code: btnWest, Value: 1},
+		{Type: evKey, Code: keyRecord, Value: 1},
+		{Type: evKey, Code: btnGripLeft, Value: 1},
+		{Type: evAbs, Code: absX, Value: 32767},
+		{Type: evAbs, Code: absY, Value: -32768},
+		{Type: evAbs, Code: absZ, Value: 1023},
+		{Type: evAbs, Code: absHat0X, Value: -1},
+	} {
+		if err := source.apply(event); err != nil {
+			t.Fatalf("apply %+v: %v", event, err)
+		}
+	}
 
 	if !source.state.Button(ButtonA) ||
 		!source.state.Button(ButtonX) ||
@@ -161,14 +168,14 @@ func TestLinuxReadCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	defer testutil.Close(t, writer)
 
 	source := &linuxSource{file: reader}
 	// Close on every exit path. A t.Fatal below would otherwise leak the
 	// descriptor until finalization, and these tests run in parallel, so a
 	// recycled descriptor number shows up as a spurious readiness in another
 	// test rather than as a failure here.
-	defer source.Close()
+	defer testutil.Close(t, source)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 
@@ -187,7 +194,7 @@ func TestLinuxPollTimeoutProbesFreshEvdevAttachment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	defer testutil.Close(t, writer)
 	var probes atomic.Int64
 	source := &linuxSource{
 		file: reader,
@@ -196,7 +203,7 @@ func TestLinuxPollTimeoutProbesFreshEvdevAttachment(t *testing.T) {
 			return nil
 		},
 	}
-	defer source.Close()
+	defer testutil.Close(t, source)
 	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Millisecond)
 	defer cancel()
 	if _, err := source.Read(ctx); !errors.Is(err, context.DeadlineExceeded) {
@@ -218,7 +225,7 @@ func TestLinuxBusyStreamRefreshesAttachmentEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	defer testutil.Close(t, writer)
 	var probes atomic.Int64
 	source := &linuxSource{
 		file: reader,
@@ -227,7 +234,7 @@ func TestLinuxBusyStreamRefreshesAttachmentEvidence(t *testing.T) {
 			return nil
 		},
 	}
-	defer source.Close()
+	defer testutil.Close(t, source)
 	if err := source.checkEvdevAttachment(); err != nil {
 		t.Fatal(err)
 	}
@@ -263,14 +270,14 @@ func TestLinuxFailedAttachmentProbeReportsDisconnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	defer testutil.Close(t, writer)
 	source := &linuxSource{
 		file: reader,
 		probeAttachment: func() error {
 			return syscall.ENODEV
 		},
 	}
-	defer source.Close()
+	defer testutil.Close(t, source)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if _, err := source.Read(ctx); !errors.Is(err, teleop.ErrDisconnected) {
@@ -289,8 +296,8 @@ func TestLinuxReadDecodesEvdevReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
-	defer writer.Close()
+	defer testutil.Close(t, reader)
+	defer testutil.Close(t, writer)
 
 	report := []linuxInputEvent{
 		{Type: evKey, Code: btnNorth, Value: 1},
@@ -323,7 +330,7 @@ func TestLinuxCloseInterruptsRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer writer.Close()
+	defer testutil.Close(t, writer)
 
 	source := &linuxSource{file: reader}
 	result := make(chan error, 1)
@@ -352,7 +359,7 @@ func TestLinuxEOFMeansDisconnected(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close()
+	defer testutil.Close(t, reader)
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}

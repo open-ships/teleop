@@ -3,6 +3,7 @@
 package assured
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 )
@@ -12,6 +13,5 @@ func syncParentDirectory(path string) error {
 	if err != nil {
 		return err
 	}
-	defer directory.Close()
-	return directory.Sync()
+	return errors.Join(directory.Sync(), directory.Close())
 }

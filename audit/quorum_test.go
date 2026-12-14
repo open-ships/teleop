@@ -137,7 +137,8 @@ func TestQuorumAnchorRejectsNilCallInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := anchor.Publish(nil, audit.Checkpoint{}); err == nil {
+	var nilContext context.Context
+	if err := anchor.Publish(nilContext, audit.Checkpoint{}); err == nil {
 		t.Fatal("nil context unexpectedly accepted")
 	}
 	var nilAnchor *audit.QuorumAnchor

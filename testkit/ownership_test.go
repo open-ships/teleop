@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -45,7 +46,7 @@ func TestFakeSourceCopiesAtPush(t *testing.T) {
 	original := observationWithReferences()
 	want := original.Clone()
 	source := testkit.NewFakeSource(teleop.Descriptor{}, 1)
-	defer source.Close()
+	defer testutil.Close(t, source)
 	if err := source.PushObservation(t.Context(), original); err != nil {
 		t.Fatal(err)
 	}

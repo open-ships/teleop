@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/assured"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 	"github.com/open-ships/teleop/testkit"
 )
@@ -279,7 +281,7 @@ func exactSource(rumble bool) *testkit.FakeSource {
 }
 
 func validConfig(
-	t *testing.T,
+	t testing.TB,
 	store assured.EvidenceStore,
 	anchor audit.Anchor,
 	actuator safety.Actuator,
@@ -289,7 +291,7 @@ func validConfig(
 	if err != nil {
 		t.Fatal(err)
 	}
-	maritime := safety.DefaultMaritimeConfig(teleop.ButtonBumperRight)
+	maritime := safety.DefaultStrictConfig(teleop.ButtonBumperRight)
 	maritime.CommandTimeout = 500 * time.Millisecond
 	maritime.TransportTimeout = 500 * time.Millisecond
 	maritime.LoopWatchdog = 500 * time.Millisecond
@@ -311,7 +313,7 @@ func validConfig(
 			Policy: safety.CommandPolicyFunc(func(ctx context.Context, request safety.PolicyRequest) (safety.PolicyDecision, error) {
 				return safety.PolicyDecision{Permit: true, PolicyID: "test-only", Subject: "test", Authorization: "test", ExpiresAt: time.Now().Add(time.Hour)}, nil
 			}),
-			EngineeredSafeState: safety.VesselCommand{
+			EngineeredSafeState: safety.Command{
 				Name: "vessel.safe",
 				Payload: map[string]any{
 					"propulsion": 0,
@@ -364,7 +366,7 @@ func testAssuredManifestProfile(t *testing.T, spelling string) {
 	config, public := validConfig(t, store, anchor, actuator)
 	expected := config.Maritime
 	if spelling == "Safety" {
-		config.Safety, config.Maritime = expected, safety.MaritimeConfig{}
+		config.Safety, config.Maritime = expected, safety.StrictConfig{}
 	}
 	stateful := &statefulSafePayload{}
 	config.Authority.EngineeredSafeState.Payload = stateful
@@ -497,7 +499,7 @@ func TestAssuredSessionPersistsCausalAuthorityChainAndWitnessesFooter(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer subscription.Close()
+	defer testutil.Close(t, subscription)
 	livenessCtx, cancelLiveness := context.WithTimeout(t.Context(), time.Second)
 	defer cancelLiveness()
 	for {
@@ -511,7 +513,7 @@ func TestAssuredSessionPersistsCausalAuthorityChainAndWitnessesFooter(t *testing
 		}
 	}
 	result, err := session.Apply(t.Context(), safety.ApplyRequest{
-		Intent: safety.VesselCommand{
+		Intent: safety.Command{
 			Name:    "propulsion.request",
 			Payload: map[string]any{"throttle": 0.25},
 		},
@@ -732,16 +734,16 @@ func testAssuredRejectsSources(t *testing.T, spelling string) {
 		store := &syncStore{}
 		config, _ := validConfig(t, store, &witnessAnchor{}, &acceptingActuator{})
 		if spelling == "Safety" {
-			config.Safety, config.Maritime = config.Maritime, safety.MaritimeConfig{}
+			config.Safety, config.Maritime = config.Maritime, safety.StrictConfig{}
 		}
 		source := exactSource(false)
-		defer source.Close()
+		defer testutil.Close(t, source)
 		descriptor := source.Descriptor()
 		sampled := testkit.NewFakeSource(teleop.Descriptor{
 			ID:         descriptor.ID,
 			Capability: teleop.Capabilities{AuditGrade: teleop.AuditSampledState},
 		}, 1)
-		defer sampled.Close()
+		defer testutil.Close(t, sampled)
 		sampled.SetTransportHealth(teleop.TransportHealth{SilenceVerifiable: true})
 		_, err := assured.OpenSource(t.Context(), sampled, config)
 		if !errors.Is(err, assured.ErrAuditGrade) {
@@ -755,7 +757,7 @@ func testAssuredRejectsSources(t *testing.T, spelling string) {
 		config.Maritime.TransportTimeout = 75 * time.Millisecond
 		config.Authority.CommandTTL = 50 * time.Millisecond
 		if spelling == "Safety" {
-			config.Safety, config.Maritime = config.Maritime, safety.MaritimeConfig{}
+			config.Safety, config.Maritime = config.Maritime, safety.StrictConfig{}
 		}
 		source := exactSource(false)
 		source.SetTransportHealth(teleop.TransportHealth{})
@@ -1252,7 +1254,7 @@ func (source *blockingRumbleSource) SetRumble(ctx context.Context, rumble teleop
 
 func TestCloseSerializesWithInflightRumbleAndLeavesOutputStopped(t *testing.T) {
 	store := &syncStore{}
-	config, _ := validConfig(t, store, &witnessAnchor{}, &acceptingActuator{})
+	config, public := validConfig(t, store, &witnessAnchor{}, &acceptingActuator{})
 	source := &blockingRumbleSource{
 		FakeSource: exactSource(true),
 		entered:    make(chan struct{}),
@@ -1273,9 +1275,16 @@ func TestCloseSerializesWithInflightRumbleAndLeavesOutputStopped(t *testing.T) {
 	}
 	closeDone := make(chan error, 1)
 	go func() { closeDone <- session.Close() }()
-	close(source.release)
-	if err := <-rumbleDone; err != nil {
-		t.Fatalf("SetRumble: %v", err)
+	// Leave the source blocked. Shutdown must cancel the operation, retain
+	// its outcome, then stop the device before finalizing the signed log.
+	defer close(source.release)
+	select {
+	case err := <-rumbleDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SetRumble: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close failed to cancel output")
 	}
 	select {
 	case err := <-closeDone:
@@ -1288,6 +1297,23 @@ func TestCloseSerializesWithInflightRumbleAndLeavesOutputStopped(t *testing.T) {
 	if got := source.Rumble(); got != (teleop.Rumble{}) {
 		t.Fatalf("rumble after serialized Close = %+v", got)
 	}
+	records, _, err := audit.ReadTrusted(bytes.NewReader(store.bytes()), public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range records {
+		if r.Kind != teleop.EventCommand {
+			continue
+		}
+		var e teleop.CommandEvent
+		if err := json.Unmarshal(r.Payload, &e); err != nil {
+			t.Fatal(err)
+		}
+		if e.Command == "assured.rumble.outcome" && !e.Authorized && strings.Contains(e.Reason, context.Canceled.Error()) {
+			return
+		}
+	}
+	t.Fatal("missing canceled rumble outcome")
 }
 
 func TestDonePublishesFinalCloseError(t *testing.T) {

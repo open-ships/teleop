@@ -9,6 +9,7 @@ import (
 
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/generic"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/profiles"
 )
 
@@ -68,7 +69,7 @@ func TestSaveNewMappingDoesNotOverwrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
+	defer testutil.Close(t, file)
 	if _, err := generic.LoadMapping(file); err != nil {
 		t.Fatal(err)
 	}

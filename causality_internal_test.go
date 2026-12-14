@@ -35,7 +35,7 @@ func TestControllerPublishedCausalityScalesWithStreams(t *testing.T) {
 	if got := controller.published.StreamCount(); got != 2 {
 		t.Fatalf("retained streams = %d, want 2 after %d events", got, events+3)
 	}
-	if err := controller.validateCommandCauses([]EventID{
+	if err := controller.ValidateCommandCauses([]EventID{
 		{Session: session, Stream: "input", Sequence: 1},
 		{Session: session, Stream: "input", Sequence: events},
 		{Session: session, Stream: "derived", Sequence: 2},
@@ -61,7 +61,7 @@ func TestControllerCommandCausesRequireSameSessionAndPublishedPrefix(t *testing.
 	}
 	for name, cause := range tests {
 		t.Run(name, func(t *testing.T) {
-			if err := controller.validateCommandCauses([]EventID{cause}); !errors.Is(
+			if err := controller.ValidateCommandCauses([]EventID{cause}); !errors.Is(
 				err,
 				ErrInvalidState,
 			) {

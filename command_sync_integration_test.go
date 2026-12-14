@@ -399,12 +399,13 @@ func TestAuditRecorderRejectsNilRecordContexts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var nilContext context.Context // Exercise the public nil-input rejection path.
 	for name, record := range map[string]func(*audit.Recorder) error{
 		"event": func(recorder *audit.Recorder) error {
-			return recorder.Record(nil, event)
+			return recorder.Record(nilContext, event)
 		},
 		"canonical event": func(recorder *audit.Recorder) error {
-			return recorder.RecordCanonical(nil, canonical)
+			return recorder.RecordCanonical(nilContext, canonical)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

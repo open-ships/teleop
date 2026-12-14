@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -187,22 +188,31 @@ func inspectLinuxDevice(path string) (teleop.Descriptor, bool, error) {
 	if err != nil {
 		return teleop.Descriptor{}, false, err
 	}
-	defer file.Close()
+	device, xboxDevice, err := inspectLinuxFile(file)
+	return device.descriptor, xboxDevice, errors.Join(err, file.Close())
+}
 
-	name, err := linuxDeviceString(file.Fd(), 0x06)
+type linuxDevice struct {
+	descriptor teleop.Descriptor
+	ranges     map[uint16]linuxAbsInfo
+}
+
+func inspectLinuxFile(file *os.File) (linuxDevice, bool, error) {
+	path := file.Name()
+	name, err := linuxDeviceString(file, 0x06)
 	if err != nil {
-		return teleop.Descriptor{}, false, err
+		return linuxDevice{}, false, err
 	}
 	lowerName := strings.ToLower(name)
 	if !strings.Contains(lowerName, "xbox") &&
 		!strings.Contains(lowerName, "x-box") &&
 		!strings.Contains(lowerName, "microsoft") {
-		return teleop.Descriptor{}, false, nil
+		return linuxDevice{}, false, nil
 	}
 
 	var inputID linuxInputID
-	if err := linuxIOCTL(file.Fd(), linuxIOR('E', 0x02, unsafe.Sizeof(inputID)), unsafe.Pointer(&inputID)); err != nil {
-		return teleop.Descriptor{}, false, err
+	if err := linuxFileIOCTL(file, linuxIOR('E', 0x02, unsafe.Sizeof(inputID)), unsafe.Pointer(&inputID)); err != nil {
+		return linuxDevice{}, false, err
 	}
 	transport := teleop.TransportUnknown
 	switch inputID.BusType {
@@ -212,16 +222,16 @@ func inspectLinuxDevice(path string) (teleop.Descriptor, bool, error) {
 		transport = teleop.TransportUSB
 	}
 	realPath, _ := filepath.EvalSymlinks(path)
-	supported, _, err := linuxCapabilities(file)
+	supported, ranges, err := linuxCapabilities(file)
 	if err != nil {
-		return teleop.Descriptor{}, false, err
+		return linuxDevice{}, false, err
 	}
 	if !supported[ButtonA] || !supported[teleop.StickLeft] {
-		return teleop.Descriptor{}, false, nil
+		return linuxDevice{}, false, nil
 	}
 	capability := capabilities(teleop.AuditExactBackendStream, supported)
 	capability.Rumble = linuxRumbleSupported(file)
-	return teleop.Descriptor{
+	descriptor := teleop.Descriptor{
 		ID:        teleop.DeviceID(path),
 		Type:      teleop.ControllerXbox,
 		Name:      name,
@@ -235,48 +245,86 @@ func inspectLinuxDevice(path string) (teleop.Descriptor, bool, error) {
 			"transport_health_scope": "fresh EVIOCGID evdev attachment check; not physical link response",
 		},
 		Capability: capability,
-	}, true, nil
+	}
+	return linuxDevice{descriptor: descriptor, ranges: ranges}, true, nil
+}
+
+// Retain the inspected read handle unless force feedback is available. When
+// upgrading, re-inspect the writable handle and confirm the same attachment.
+// If writable access is unavailable, keep input and disable rumble.
+// A replacement or conflicting inspection fails the open.
+func openLinuxInput(
+	path string,
+	inspect func(*os.File) (linuxDevice, bool, error),
+	openFile func(string, int, os.FileMode) (*os.File, error),
+) (*os.File, linuxDevice, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			err = fmt.Errorf("%w: open %s: %v", teleop.ErrPermission, path, err)
+		}
+		return nil, linuxDevice{}, err
+	}
+	fail := func(err error) (*os.File, linuxDevice, error) {
+		_ = file.Close()
+		return nil, linuxDevice{}, err
+	}
+	original, err := file.Stat()
+	if err != nil {
+		return fail(err)
+	}
+	device, ok, err := inspect(file)
+	if err != nil {
+		return fail(err)
+	}
+	if !ok {
+		return fail(fmt.Errorf("%w: %s is not an Xbox controller", teleop.ErrUnavailable, path))
+	}
+
+	changed := fmt.Errorf("%w: input device at %s changed during open", teleop.ErrUnavailable, path)
+	if device.descriptor.Capability.Rumble {
+		writable, err := openFile(path, os.O_RDWR, 0)
+		if err != nil {
+			device.descriptor.Capability.Rumble = false
+		} else {
+			_ = file.Close()
+			file = writable
+			current, err := file.Stat()
+			if err != nil {
+				return fail(err)
+			}
+			if !os.SameFile(original, current) {
+				return fail(changed)
+			}
+			upgraded, ok, err := inspect(file)
+			if err != nil {
+				return fail(err)
+			}
+			if !ok || !reflect.DeepEqual(upgraded.descriptor, device.descriptor) {
+				return fail(changed)
+			}
+			device = upgraded
+		}
+	}
+	current, err := os.Stat(path)
+	if err != nil || !os.SameFile(original, current) {
+		return fail(changed)
+	}
+	return file, device, nil
 }
 
 func openPlatform(ctx context.Context, id teleop.DeviceID) (teleop.InputSource, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path := string(id)
-	descriptor, xboxDevice, err := inspectLinuxDevice(path)
+	file, device, err := openLinuxInput(string(id), inspectLinuxFile, os.OpenFile)
 	if err != nil {
-		if errors.Is(err, os.ErrPermission) {
-			return nil, fmt.Errorf("%w: open %s: %v", teleop.ErrPermission, path, err)
-		}
-		return nil, err
-	}
-	if !xboxDevice {
-		return nil, fmt.Errorf("%w: %s is not an Xbox controller", teleop.ErrUnavailable, path)
-	}
-	var file *os.File
-	if descriptor.Capability.Rumble {
-		file, err = os.OpenFile(path, os.O_RDWR, 0)
-		if err != nil {
-			// Input remains useful when the process has read permission but not
-			// the write permission required by force feedback.
-			file, err = os.Open(path)
-			descriptor.Capability.Rumble = false
-		}
-	} else {
-		file, err = os.Open(path)
-	}
-	if err != nil {
-		return nil, err
-	}
-	_, ranges, err := linuxCapabilities(file)
-	if err != nil {
-		file.Close()
 		return nil, err
 	}
 	source := &linuxSource{
 		file:         file,
-		descriptor:   descriptor,
-		ranges:       ranges,
+		descriptor:   device.descriptor,
+		ranges:       device.ranges,
 		initial:      true,
 		rumbleEffect: -1,
 	}
@@ -284,15 +332,13 @@ func openPlatform(ctx context.Context, id teleop.DeviceID) (teleop.InputSource, 
 		return linuxProbeAttachment(file)
 	}
 	if err := source.resync(); err != nil {
-		file.Close()
-		return nil, err
+		return nil, errors.Join(err, file.Close())
 	}
 	// Establish the capability before ingest begins. A busy controller may keep
 	// poll continuously readable and therefore never reach the timeout branch
 	// that performs periodic silence probes.
 	if err := source.checkEvdevAttachment(); err != nil {
-		file.Close()
-		return nil, fmt.Errorf("initial evdev attachment probe: %w", err)
+		return nil, errors.Join(fmt.Errorf("initial evdev attachment probe: %w", err), file.Close())
 	}
 	return source, nil
 }
@@ -1021,9 +1067,9 @@ func linuxKeyControl(code uint16) (teleop.ControlID, bool) {
 	return control, ok
 }
 
-func linuxDeviceString(fd uintptr, number uintptr) (string, error) {
+func linuxDeviceString(file *os.File, number uintptr) (string, error) {
 	buffer := make([]byte, 256)
-	if err := linuxIOCTLBytes(fd, linuxIOR('E', number, uintptr(len(buffer))), buffer); err != nil {
+	if err := linuxFileIOCTL(file, linuxIOR('E', number, uintptr(len(buffer))), unsafe.Pointer(&buffer[0])); err != nil {
 		return "", err
 	}
 	if index := bytes.IndexByte(buffer, 0); index >= 0 {
@@ -1043,13 +1089,6 @@ func linuxIOCTL(fd, request uintptr, value unsafe.Pointer) error {
 		return errno
 	}
 	return nil
-}
-
-func linuxIOCTLBytes(fd, request uintptr, value []byte) error {
-	if len(value) == 0 {
-		return nil
-	}
-	return linuxIOCTL(fd, request, unsafe.Pointer(&value[0]))
 }
 
 func linuxIOCTLValue(fd, request, value uintptr) error {

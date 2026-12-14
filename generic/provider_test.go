@@ -6,9 +6,11 @@ import (
 	"maps"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/profiles"
 )
 
@@ -95,12 +97,16 @@ func TestRegistryGenericControllerEventsAndDisconnectRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer controller.Close()
+	defer func() {
+		if err := controller.Close(); !errors.Is(err, teleop.ErrDisconnected) {
+			t.Errorf("close after unplug: %v", err)
+		}
+	}()
 	sub, err := controller.Subscribe(teleop.SubscriptionOptions{Delivery: teleop.DeliveryLossless, Buffer: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer testutil.Close(t, sub)
 	raw["b1"] = 1
 	raw["x"] = 255
 	raw["y"] = 0
@@ -140,7 +146,11 @@ func TestRegistryGenericControllerEventsAndDisconnectRelease(t *testing.T) {
 func TestUnchangedSamplesRefreshTransportHealth(t *testing.T) {
 	device, mapping, raw := fixture()
 	fake := &fakeRaw{device: device, results: make(chan rawResult, 16), closed: make(chan struct{})}
-	s := &mappedSource{raw: fake, device: device, mapping: mapping, descriptor: device.Descriptor}
+	prepared, err := mapping.prepare(device, profiles.SNES, NewMapping(device, profiles.SNES).Match)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &mappedSource{raw: fake, mapping: prepared, descriptor: device.Descriptor}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	fake.results <- rawResult{state: raw}
@@ -194,4 +204,62 @@ func TestXboxOwnershipAndInvalidMapping(t *testing.T) {
 	if err != nil || len(ds) != 1 {
 		t.Fatalf("Xbox not excluded: %+v %v", ds, err)
 	}
+}
+
+func TestWatchReportsReadyDevicesAndDefersRemovalAfterPartialDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d, m, _ := fixture()
+		other := d.Clone()
+		other.Descriptor.ID = "test:2"
+		other.Descriptor.Name = "Other"
+		bad := d.Clone()
+		bad.Descriptor.ID = "test:3"
+		bad.Descriptor.Name = "Ambiguous"
+		ambiguous := m.clone()
+		ambiguous.Match = NewMapping(bad, profiles.SNES).Match
+		p, _ := testProvider(WithMapping(m), WithMapping(ambiguous), WithMapping(ambiguous))
+		poll := 0
+		p.discover = func(context.Context) ([]Device, error) {
+			poll++
+			switch poll {
+			case 1:
+				return []Device{other}, nil
+			case 2:
+				return []Device{d, bad}, nil
+			case 3:
+				d.Descriptor.Transport = teleop.TransportUSB
+				return []Device{d, bad}, nil
+			default:
+				return []Device{d, other}, nil
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		events := p.Watch(ctx)
+		expect := func(kind teleop.DeviceEventKind, id teleop.DeviceID) {
+			t.Helper()
+			select {
+			case e := <-events:
+				if e.Kind != kind || e.Descriptor.ID != id {
+					t.Fatalf("want %v %s, got %+v", kind, id, e)
+				}
+				if id == d.Descriptor.ID && e.Descriptor.Properties["mapping_status"] != "ready" {
+					t.Fatalf("not mapped: %v", e)
+				}
+			case <-time.After(1500 * time.Millisecond):
+				t.Fatalf("missing %v %s", kind, id)
+			}
+		}
+		expect(teleop.DeviceAdded, other.Descriptor.ID)
+		expect(teleop.DeviceError, "")
+		expect(teleop.DeviceAdded, d.Descriptor.ID)
+		expect(teleop.DeviceAdded, bad.Descriptor.ID)
+		expect(teleop.DeviceError, "")
+		expect(teleop.DeviceUpdated, d.Descriptor.ID)
+		expect(teleop.DeviceRemoved, bad.Descriptor.ID)
+		cancel()
+		for e := range events {
+			t.Fatalf("unexpected event on recovery: %+v", e)
+		}
+	})
 }

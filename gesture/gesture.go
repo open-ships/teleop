@@ -141,6 +141,16 @@ type Recognizer struct {
 // New validates config and constructs a recognizer. Invalid configuration
 // panics so a contradictory safety policy cannot be silently accepted.
 func New(config Config) *Recognizer {
+	recognizer, err := NewChecked(config)
+	if err != nil {
+		panic(err)
+	}
+	return recognizer
+}
+
+// NewChecked applies the same defaults as New and returns configuration
+// errors to the caller. Use it when loading settings at runtime.
+func NewChecked(config Config) (*Recognizer, error) {
 	defaults := DefaultConfig()
 	if config.TapMaximum == 0 {
 		config.TapMaximum = defaults.TapMaximum
@@ -168,7 +178,7 @@ func New(config Config) *Recognizer {
 		config.Chords[index].Buttons = canonicalControls(config.Chords[index].Buttons)
 	}
 	if err := validateConfig(config); err != nil {
-		panic(err)
+		return nil, err
 	}
 	instance := recognizerInstances.Add(1)
 	return &Recognizer{
@@ -176,22 +186,29 @@ func New(config Config) *Recognizer {
 		states:         make(map[streamKey]*streamState),
 		fallbackStream: fmt.Sprintf("gesture/%d", instance),
 		fallbackSeq:    make(map[teleop.SessionID]uint64),
-	}
+	}, nil
 }
 
 func validateConfig(config Config) error {
-	for _, value := range []float32{
-		config.StickThreshold, config.StickHysteresis,
-		config.TriggerThreshold, config.TriggerHysteresis,
+	for _, field := range []struct {
+		name  string
+		value float32
+	}{
+		{"StickThreshold", config.StickThreshold}, {"StickHysteresis", config.StickHysteresis},
+		{"TriggerThreshold", config.TriggerThreshold}, {"TriggerHysteresis", config.TriggerHysteresis},
 	} {
-		if math.IsNaN(float64(value)) || math.IsInf(float64(value), 0) {
-			return fmt.Errorf("gesture: thresholds and hysteresis must be finite")
+		if math.IsNaN(float64(field.value)) || math.IsInf(float64(field.value), 0) {
+			return fmt.Errorf("gesture: %s must be finite", field.name)
 		}
 	}
-	if config.TapMaximum < 0 ||
-		config.DoubleTapWindow < 0 ||
-		config.HoldMinimum <= 0 {
-		return fmt.Errorf("gesture: durations must be non-negative and hold minimum positive")
+	if config.TapMaximum < 0 {
+		return fmt.Errorf("gesture: TapMaximum must be non-negative")
+	}
+	if config.DoubleTapWindow < 0 {
+		return fmt.Errorf("gesture: DoubleTapWindow must be non-negative")
+	}
+	if config.HoldMinimum <= 0 {
+		return fmt.Errorf("gesture: HoldMinimum must be positive")
 	}
 	if config.TapMaximum > config.HoldMinimum {
 		return fmt.Errorf("gesture: tap maximum %s exceeds hold minimum %s", config.TapMaximum, config.HoldMinimum)
@@ -206,9 +223,9 @@ func validateConfig(config Config) error {
 	}
 	chordNames := make(map[string]struct{}, len(config.Chords))
 	chordControls := make([][]teleop.ControlID, 0, len(config.Chords))
-	for _, chord := range config.Chords {
-		if chord.Name == "" || len(canonicalControls(chord.Buttons)) < 2 {
-			return fmt.Errorf("gesture: chord must have a name and at least two distinct buttons")
+	for index, chord := range config.Chords {
+		if chord.Name == "" || len(chord.Buttons) < 2 {
+			return fmt.Errorf("gesture: Chords[%d] needs a name and at least two distinct buttons", index)
 		}
 		if _, duplicate := chordNames[chord.Name]; duplicate {
 			return fmt.Errorf("gesture: duplicate chord name %q", chord.Name)
@@ -263,7 +280,13 @@ func (r *Recognizer) AdvanceContext(
 	defer func() { r.processing = nil }()
 	var recognized []Event
 	if clock, ok := processing.(teleop.MonotonicProcessingContext); ok {
-		session, elapsed := clock.Session(), clock.Monotonic()
+		session := clock.Session()
+		var elapsed time.Duration
+		if input, ok := clock.(interface{ InputMonotonic() time.Duration }); ok {
+			elapsed = input.InputMonotonic()
+		} else {
+			elapsed = clock.Monotonic()
+		}
 		recognized = r.advanceLocked(now, &session, &elapsed)
 	} else {
 		recognized = r.advanceLocked(now, nil, nil)
@@ -284,10 +307,30 @@ func (r *Recognizer) Recognize(input teleop.Event) []Event {
 }
 
 func (r *Recognizer) recognizeLocked(input teleop.Event) []Event {
+	// A command or liveness sample may be published ahead of queued input.
+	// Only the input timeline and explicit advancement can expire taps.
+	switch input.(type) {
+	case teleop.ObservationEvent, *teleop.ObservationEvent:
+		if !input.Header().Synthetic {
+			return nil
+		}
+	case teleop.ButtonEvent, *teleop.ButtonEvent, teleop.StickEvent, *teleop.StickEvent,
+		teleop.TriggerEvent, *teleop.TriggerEvent, teleop.ConnectionEvent, *teleop.ConnectionEvent:
+	default:
+		return nil
+	}
 	header := input.Header()
 	key := streamKey{session: header.ID.Session, device: header.DeviceID}
+	if header.Synthetic && r.states[key] == nil {
+		return nil
+	}
 	state := r.state(key)
 	now := state.eventTime(header, r.processing)
+	if header.Synthetic && input.Kind() != teleop.EventConnection {
+		// Neutralization cancels pending gestures. Close only those that had
+		// already started. A later synthetic edge cannot start another one.
+		return r.reset(state, header, now)
+	}
 	r.expireTaps(state, now)
 	switch event := input.(type) {
 	case teleop.ButtonEvent:
@@ -304,11 +347,13 @@ func (r *Recognizer) recognizeLocked(input teleop.Event) []Event {
 		return r.processTrigger(state, *event)
 	case teleop.ConnectionEvent:
 		if event.State == teleop.Disconnected {
-			return r.reset(key, state, event.Meta, now)
+			delete(r.states, key)
+			return r.reset(state, event.Meta, now)
 		}
 	case *teleop.ConnectionEvent:
 		if event.State == teleop.Disconnected {
-			return r.reset(key, state, event.Meta, now)
+			delete(r.states, key)
+			return r.reset(state, event.Meta, now)
 		}
 	}
 	return nil
@@ -370,6 +415,7 @@ func (r *Recognizer) advanceLocked(wall time.Time, session *teleop.SessionID, el
 			if pressState.consumed || pressState.holdSent || duration < r.config.HoldMinimum {
 				continue
 			}
+			delete(state.lastTap, button)
 			pressState.holdSent = true
 			startedAt := pressState.header.ObservedAt.Add(r.config.HoldMinimum)
 			cause := pressState.header
@@ -417,7 +463,7 @@ func (r *Recognizer) processButton(state *streamState, event teleop.ButtonEvent,
 	pressState, found := state.pressed[event.Button]
 	delete(state.pressed, event.Button)
 	result := r.endedChords(state, event)
-	if !found || pressState.consumed {
+	if !found || (pressState.consumed && !pressState.holdSent) {
 		return result
 	}
 	duration := now.Sub(pressState.at)
@@ -439,6 +485,7 @@ func (r *Recognizer) processButton(state *streamState, event teleop.ButtonEvent,
 		return append(result, ended)
 	}
 	if duration >= r.config.HoldMinimum {
+		delete(state.lastTap, event.Button)
 		// The release reveals an elapsed hold. Preserve the press as its
 		// cause, but publication occurs on the release's timeline.
 		cause := pressState.header
@@ -637,7 +684,6 @@ func (r *Recognizer) processTrigger(state *streamState, event teleop.TriggerEven
 }
 
 func (r *Recognizer) reset(
-	key streamKey,
 	state *streamState,
 	cause teleop.Header,
 	now time.Time,
@@ -657,7 +703,7 @@ func (r *Recognizer) reset(
 	}
 	for _, button := range sortedPressed(state.pressed) {
 		value := state.pressed[button]
-		if value.consumed || !value.holdSent {
+		if !value.holdSent {
 			continue
 		}
 		duration := max(now.Sub(value.at), 0)
@@ -702,7 +748,12 @@ func (r *Recognizer) reset(
 			))
 		}
 	}
-	delete(r.states, key)
+	// Keep the time basis for future inputs after stale or invalid samples.
+	clear(state.pressed)
+	clear(state.lastTap)
+	clear(state.activeChords)
+	clear(state.stickRegions)
+	clear(state.triggerDown)
 	return result
 }
 

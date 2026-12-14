@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -42,7 +44,11 @@ func TestSNESMappingSimultaneousControlsAndRelease(t *testing.T) {
 	raw["b5"] = 1
 	raw["x"] = 255
 	raw["y"] = 0
-	state, err := mapping.apply(device, raw)
+	prepared, err := mapping.prepare(device, profiles.SNES, mapping.Match)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := prepared.apply(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +56,7 @@ func TestSNESMappingSimultaneousControlsAndRelease(t *testing.T) {
 		t.Fatalf("incorrect simultaneous input: %+v", state)
 	}
 	_, _, raw = fixture()
-	state, err = mapping.apply(device, raw)
+	state, err = prepared.apply(raw)
 	if err != nil || state.Button(teleop.ButtonFaceSouth) || state.DPad != (teleop.DPad{}) {
 		t.Fatalf("release: %+v %v", state, err)
 	}
@@ -119,12 +125,16 @@ func TestMappingRejectsInvalidInputAndWrongDevice(t *testing.T) {
 			t.Fatalf("accepted invalid mapping: %+v", mm)
 		}
 	}
+	prepared, err := m.prepare(d, profiles.SNES, m.Match)
+	if err != nil {
+		t.Fatal(err)
+	}
 	raw["x"] = 999
-	if _, err := m.apply(d, raw); !errors.Is(err, teleop.ErrInvalidState) {
+	if _, err := prepared.apply(raw); !errors.Is(err, teleop.ErrInvalidState) {
 		t.Fatalf("accepted out-of-range axis: %v", err)
 	}
 	delete(raw, "x")
-	if _, err := m.apply(d, raw); !errors.Is(err, teleop.ErrInvalidState) {
+	if _, err := prepared.apply(raw); !errors.Is(err, teleop.ErrInvalidState) {
 		t.Fatalf("accepted incomplete sample: %v", err)
 	}
 }
@@ -170,5 +180,83 @@ func TestHatSetupLearnsCardinalsAndRejectsDiagonals(t *testing.T) {
 	}
 	if _, err := DetectBinding(device, baseline, RawState{"hat": 2}, teleop.DPadUp); err == nil {
 		t.Fatal("learned diagonal")
+	}
+}
+
+// Reference implementation for equivalence tests of prepared bindings.
+func (m Mapping) apply(d Device, raw RawState) (teleop.State, error) {
+	if err := validateRaw(d, raw); err != nil {
+		return teleop.State{}, err
+	}
+	controls := map[string]RawControl{}
+	for _, c := range d.Controls {
+		controls[c.ID] = c
+	}
+	var state teleop.State
+	for _, b := range m.Bindings {
+		state.SetButton(b.Control, pressed(controls[b.Input], raw[b.Input], b.Mode))
+	}
+	return state, nil
+}
+
+func TestLoadMappingRejectsCaseAliasesAtEveryLevel(t *testing.T) {
+	_, m, _ := fixture()
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"profile", "backend", "input"} {
+		key := `"` + field + `":`
+		for _, replacement := range []string{strings.ToUpper(key), strings.ToUpper(key) + `"alias",` + key} {
+			bad := strings.Replace(string(data), key, replacement, 1)
+			if _, err := LoadMapping(strings.NewReader(bad)); err == nil {
+				t.Errorf("accepted %s", replacement)
+			}
+		}
+	}
+}
+
+func TestProfileRequiresCanonicalControlKinds(t *testing.T) {
+	for _, id := range []teleop.ControlID{teleop.StickLeft, teleop.StickRight, teleop.TriggerLeft, teleop.TriggerRight, teleop.DPadUp} {
+		p := profiles.Profile{ID: "custom", Controls: []teleop.ControlDescriptor{{ID: id, Kind: teleop.ControlButton}}}
+		if err := validateProfile(p); !errors.Is(err, teleop.ErrInvalidState) {
+			t.Errorf("accepted %q as button", id)
+		}
+	}
+}
+
+func TestPreparedMappingMatchesReferenceForHatAxisAndExtension(t *testing.T) {
+	d, m, base := fixture()
+	profile := profiles.SNES.Clone()
+	profile.Controls = append(profile.Controls, teleop.ControlDescriptor{ID: "custom.press", Kind: teleop.ControlButton})
+	d.Controls = append(d.Controls, RawControl{ID: "hat", Kind: RawHat, Maximum: 7})
+	m.Match = NewMapping(d, profile).Match
+	m.Bindings = append(m.Bindings, Binding{Control: "custom.press", Input: "hat", Mode: HatRight})
+	base["hat"] = -1
+	if err := m.Validate(d, profile); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := m.prepare(d, profile, m.Match)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for hat := int64(-1); hat <= 8; hat++ {
+		for _, axis := range []int64{0, 63, 127, 192, 255} {
+			raw := maps.Clone(base)
+			raw["hat"], raw["x"], raw["b2"] = hat, axis, 1
+			want, err := m.apply(d, raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := prepared.apply(raw)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("raw %v got %+v, want %+v: %v", raw, got, want, err)
+			}
+		}
+	}
+	mixed := maps.Clone(base)
+	mixed["b1"], mixed["hat"] = 1, 1
+	if _, err := DetectBinding(d, base, mixed, teleop.DPadUp); !errors.Is(err, ErrAmbiguousInput) {
+		t.Fatalf("diagonal and button: %v", err)
 	}
 }

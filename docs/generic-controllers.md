@@ -28,7 +28,9 @@ Setup asks you to release all controls and press Enter, then to hold and release
 each of twelve controls in turn. Press only the requested button or cardinal
 D-pad direction. Hold it until setup reports that it was captured. Ctrl-C
 cancels; each press/release step has a 45-second timeout. Duplicate assignments
-are rejected.
+are rejected. If setup sees a diagonal or several inputs at once, release
+all controls before trying the same step again. Normal gameplay can still
+report diagonal directions.
 
 Completed mappings are saved separately by device identity, raw input layout
 and profile under `teleop/mappings` in the OS user configuration directory
@@ -37,6 +39,8 @@ another controller does not replace existing devices' mappings, and the monitor
 does not remember your controller selection. A cancelled or incomplete setup
 does not save a mapping. If saving fails, the learned mapping can still be used
 for the current session and the monitor reports that it could not save it.
+If saved files conflict, the monitor identifies the files and skips that
+mapping. Remove the duplicate or supply a single explicit override.
 
 Generic mappings currently use the SNES layout. No raw button numbering is
 guessed. An unmapped device appears as “needs mapping” in the picker. The input
@@ -102,7 +106,14 @@ See the complete runnable [example](../examples/generic/main.go). Multiple
 mappings can be registered with repeated `WithMapping` options. Multiple
 matches for a device/profile produce an error rather than choosing arbitrarily.
 Options and discovered descriptors are copied to prevent caller mutation from
-changing active mappings.
+changing active mappings. JSON mapping keys are case-sensitive. Correct
+duplicate, unknown or misspelled fields and avoid using reserved analog
+control IDs for digital extensions. A device prepares the control lookups once
+on open. Reopen it to use a different mapping.
+
+If discovery returns descriptors alongside an error, `Watch` can report
+healthy additions and changes. It waits for a complete scan before inferring
+a removal, so a bad mapping cannot make another device appear unplugged.
 
 For mixed providers, use the existing registry:
 

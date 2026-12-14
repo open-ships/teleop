@@ -259,3 +259,22 @@ func TestReferenceAdapterCarriesGrantAndReportsOnlySimulation(t *testing.T) {
 		t.Fatalf("ack=%+v err=%v", ack, err)
 	}
 }
+
+func TestMalformedGrantDoesNotPreventFallback(t *testing.T) {
+	f := setup(t)
+	a, err := f.r.Actuator(f.sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.Send(policy.WithGrant(t.Context(), f.grant), f.message(t, 2, false, 0.25).Envelope); err != nil {
+		t.Fatal(err)
+	}
+	if f.r.Snapshot().Fallback {
+		t.Fatal("expected live")
+	}
+	bad := f.grant
+	bad.Grant.ExpiresAt = bad.Grant.ExpiresAt.AddDate(10000, 0, 0)
+	if _, err = a.Send(policy.WithGrant(t.Context(), bad), f.message(t, 3, true, 0).Envelope); err != nil || !f.r.Snapshot().Fallback {
+		t.Errorf("fallback failed, live=%v err=%v", !f.r.Snapshot().Fallback, err)
+	}
+}

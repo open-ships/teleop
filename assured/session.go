@@ -1,7 +1,6 @@
 package assured
 
 import (
-	"bytes"
 	"context"
 	"crypto"
 	"crypto/ed25519"
@@ -9,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"slices"
 	"sync"
 	"time"
 
@@ -103,7 +101,7 @@ type Config struct {
 	// Maritime is the original spelling of Safety. Its guarantees are identical.
 	//
 	// Deprecated: use Safety.
-	Maritime safety.MaritimeConfig
+	Maritime safety.StrictConfig
 	// Authority supplies the application-defined safe command and receiver
 	// lease; Actuator is the sole system-under-control output adapter.
 	Authority safety.AuthorityConfig
@@ -148,7 +146,8 @@ type Session struct {
 	stateMu sync.Mutex
 	closing bool
 
-	outputMu sync.Mutex
+	outputMu     sync.Mutex
+	cancelRumble context.CancelFunc // stateMu protects the current operation
 
 	closeOnce sync.Once
 	closeDone chan struct{}
@@ -356,6 +355,12 @@ func open(
 		return nil, errors.Join(err, session.closeNow())
 	}
 
+	// The independent check can expire while Bind or the first witness
+	// is outstanding. Never hand out a ready session on that stale check.
+	if ready, err := transportReady(controller, config.Safety.TransportTimeout); !ready || err != nil {
+		return nil, errors.Join(ErrTransportUnverifiable, err, session.closeNow())
+	}
+
 	go session.finalizeWhenControllerStops()
 	return session, nil
 }
@@ -389,7 +394,11 @@ func (session *Session) Subscribe(options teleop.SubscriptionOptions) (teleop.Su
 // EvidenceStatus returns an isolated snapshot of local durability and witness
 // coverage.
 func (session *Session) EvidenceStatus() audit.EvidenceStatus {
-	return session.recorder.EvidenceStatus()
+	status := session.recorder.EvidenceStatus()
+	if err := session.authority.EvidenceError(); err != nil {
+		status.Err = errors.Join(status.Err, ErrEvidenceNotDurable, err)
+	}
+	return status
 }
 
 // Done closes after ordered finalization, including EvidenceStore closure.
@@ -443,7 +452,7 @@ func (session *Session) EmergencyStop(ctx context.Context, detail string) error 
 	return session.authority.EmergencyStop(ctx, detail)
 }
 
-// Apply is the only exposed vessel-command path.
+// Apply is the only exposed command application path.
 func (session *Session) Apply(
 	ctx context.Context,
 	request safety.ApplyRequest,
@@ -452,76 +461,6 @@ func (session *Session) Apply(
 		return safety.ApplyResult{}, err
 	}
 	return session.authority.Apply(ctx, request)
-}
-
-// SetRumble synchronously records an attempt, performs the output, and records
-// its outcome. If outcome evidence is unavailable, it immediately attempts to
-// stop rumble so an unaudited effect cannot remain active.
-func (session *Session) SetRumble(ctx context.Context, rumble teleop.Rumble) error {
-	if err := session.active(ctx); err != nil {
-		return err
-	}
-	session.outputMu.Lock()
-	defer session.outputMu.Unlock()
-	if err := session.active(ctx); err != nil {
-		return err
-	}
-
-	attemptID, attemptErr := session.bridge.recordCommand(ctx, teleop.Command{
-		Name:       "assured.rumble.attempt",
-		Payload:    rumbleAttempt{Requested: rumble},
-		Authorized: true,
-	})
-	if attemptErr != nil {
-		return attemptErr
-	}
-
-	operationErr := session.controller.SetRumble(ctx, rumble)
-	outcomeCtx, cancelOutcome := session.safetyContext(ctx)
-	_, outcomeErr := session.bridge.recordCommand(outcomeCtx, teleop.Command{
-		Name: "assured.rumble.outcome",
-		Payload: rumbleOutcome{
-			Attempt:   attemptID.String(),
-			Requested: rumble,
-			Accepted:  operationErr == nil,
-			Error:     errorText(operationErr),
-		},
-		Authorized: operationErr == nil,
-		Reason:     errorText(operationErr),
-		Causes:     []teleop.EventID{attemptID},
-	})
-	cancelOutcome()
-	if outcomeErr == nil {
-		return operationErr
-	}
-
-	stopCtx, cancelStop := session.safetyContext(ctx)
-	stopErr := session.controller.SetRumble(stopCtx, teleop.Rumble{})
-	_, stopEvidenceErr := session.bridge.recordCommand(stopCtx, teleop.Command{
-		Name: "assured.rumble.safe_stop",
-		Payload: rumbleOutcome{
-			Attempt:   attemptID.String(),
-			Requested: teleop.Rumble{},
-			Accepted:  stopErr == nil,
-			Error:     errorText(stopErr),
-		},
-		Authorized: stopErr == nil,
-		Reason:     errorText(stopErr),
-		Causes:     []teleop.EventID{attemptID},
-	})
-	cancelStop()
-	return errors.Join(operationErr, outcomeErr, stopErr, stopEvidenceErr)
-}
-
-type rumbleAttempt struct {
-	Requested teleop.Rumble `json:"requested"`
-}
-
-type rumbleOutcome struct {
-	Attempt   string        `json:"attempt"`
-	Requested teleop.Rumble `json:"requested"`
-	Accepted  bool          `json:"accepted"`
-	Error     string        `json:"error,omitempty"`
 }
 
 // Close is ordered and idempotent: Authority first applies the engineered
@@ -548,7 +487,11 @@ func (session *Session) finalizeWhenControllerStops() {
 func (session *Session) finalize() (result error) {
 	session.stateMu.Lock()
 	session.closing = true
+	cancelRumble := session.cancelRumble
 	session.stateMu.Unlock()
+	if cancelRumble != nil {
+		cancelRumble()
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), session.shutdownTimeout)
 	defer cancel()
@@ -580,6 +523,7 @@ func (session *Session) finalize() (result error) {
 	storeCloseErr := closeEvidenceStore(session.store)
 	return errors.Join(
 		authorityErr,
+		session.authority.EvidenceError(),
 		controllerErr,
 		recorderErr,
 		storeSyncErr,
@@ -645,510 +589,6 @@ func (session *Session) checkpointAndWitness(ctx context.Context, reason string)
 	return nil
 }
 
-type evidenceBridge struct {
-	mu         sync.RWMutex
-	controller *teleop.Controller
-	recorder   *audit.Recorder
-	identities map[safety.EvidenceID]teleop.EventID
-	terminal   bool
-	session    teleop.SessionID
-	device     teleop.DeviceID
-
-	terminalMu       sync.Mutex
-	terminalSequence uint64
-}
-
-func (bridge *evidenceBridge) bind(
-	controller *teleop.Controller,
-	descriptor teleop.Descriptor,
-) {
-	bridge.mu.Lock()
-	bridge.controller = controller
-	bridge.identities = make(map[safety.EvidenceID]teleop.EventID)
-	bridge.session = controller.Session()
-	bridge.device = descriptor.ID
-	bridge.mu.Unlock()
-}
-
-// enableTerminalRecording is the sole exception to routing Activity Evidence
-// through Controller.RecordCommandSync. It is enabled only after Controller's
-// Done channel proves that its sink queues have drained and its identity
-// allocator can no longer accept work. A private stream then lets ordered
-// shutdown evidence reach the still-open Recorder before footer finalization.
-func (bridge *evidenceBridge) enableTerminalRecording() {
-	bridge.mu.Lock()
-	if bridge.controller != nil && channelClosed(bridge.controller.Done()) {
-		bridge.terminal = true
-	}
-	bridge.mu.Unlock()
-}
-
-func (bridge *evidenceBridge) Commit(
-	ctx context.Context,
-	record safety.EvidenceRecord,
-) (safety.EvidenceID, error) {
-	reason := record.Detail
-	if record.Error != "" {
-		reason = record.Error
-	}
-	causes := append([]teleop.EventID(nil), record.Causes...)
-	bridge.mu.RLock()
-	parent, parentKnown := bridge.identities[record.ParentID]
-	pendingParents := len(bridge.identities)
-	bridge.mu.RUnlock()
-	// Authority is serialized, so healthy traffic has only a handful of open
-	// chains. Repeated partially recorded failures must fail closed, not grow
-	// unbounded bookkeeping or evict identities and silently lose causality.
-	if pendingParents >= maxPendingEvidenceParents && !parentKnown && evidenceCanBeParent(record.Kind) {
-		return "", fmt.Errorf("%w: too many unfinished authority evidence chains", ErrEvidenceNotDurable)
-	}
-	if parentKnown && !containsEventID(causes, parent) {
-		causes = append(causes, parent)
-	}
-	id, err := bridge.recordCommand(ctx, teleop.Command{
-		Name:       string(record.Kind),
-		Payload:    record.Clone(),
-		Authorized: evidenceAuthorized(record),
-		Reason:     reason,
-		Causes:     causes,
-	})
-	if err != nil {
-		return "", err
-	}
-	evidenceID := safety.EvidenceID(id.String())
-	bridge.advanceIdentity(record.Kind, record.ParentID, evidenceID, id)
-	return evidenceID, nil
-}
-
-const maxPendingEvidenceParents = 64
-
-func (bridge *evidenceBridge) advanceIdentity(
-	kind safety.EvidenceKind,
-	parentID safety.EvidenceID,
-	evidenceID safety.EvidenceID,
-	eventID teleop.EventID,
-) {
-	bridge.mu.Lock()
-	defer bridge.mu.Unlock()
-	if parentID != "" {
-		delete(bridge.identities, parentID)
-	}
-	if evidenceCanBeParent(kind) {
-		bridge.identities[evidenceID] = eventID
-	}
-}
-
-func evidenceCanBeParent(kind safety.EvidenceKind) bool {
-	switch kind {
-	case safety.EvidenceLifecycleAttempt,
-		safety.EvidenceDecision,
-		safety.EvidenceIntent,
-		safety.EvidenceSent:
-		return true
-	default:
-		return false
-	}
-}
-
-func (bridge *evidenceBridge) recordCommand(
-	ctx context.Context,
-	command teleop.Command,
-) (teleop.EventID, error) {
-	bridge.mu.RLock()
-	controller := bridge.controller
-	terminal := bridge.terminal
-	bridge.mu.RUnlock()
-	if controller == nil {
-		return teleop.EventID{}, fmt.Errorf("%w: evidence bridge is unbound", ErrControllerContract)
-	}
-	before := bridge.recorder.EvidenceStatus()
-	var id teleop.EventID
-	var err error
-	if terminal {
-		id, err = bridge.recordTerminalCommand(ctx, command)
-	} else {
-		id, err = controller.RecordCommandSync(ctx, command)
-	}
-	if err != nil {
-		return teleop.EventID{}, err
-	}
-	after := bridge.recorder.EvidenceStatus()
-	if err := validateDurability(after, before.AcceptedEvents+1); err != nil {
-		return teleop.EventID{}, err
-	}
-	return id, nil
-}
-
-func (bridge *evidenceBridge) recordTerminalCommand(
-	ctx context.Context,
-	command teleop.Command,
-) (teleop.EventID, error) {
-	bridge.terminalMu.Lock()
-	defer bridge.terminalMu.Unlock()
-	if ctx == nil {
-		return teleop.EventID{}, fmt.Errorf("%w: nil terminal evidence context", ErrInvalidConfig)
-	}
-	if err := ctx.Err(); err != nil {
-		return teleop.EventID{}, err
-	}
-	if command.Name == "" {
-		return teleop.EventID{}, fmt.Errorf("%w: terminal command name is empty", ErrInvalidConfig)
-	}
-	payload, err := json.Marshal(command.Payload)
-	if err != nil {
-		return teleop.EventID{}, fmt.Errorf("encode terminal command: %w", err)
-	}
-	monotonic, err := controllerMonotonic(bridge.controller)
-	if err != nil {
-		return teleop.EventID{}, err
-	}
-	now, err := controllerWallTime(bridge.controller)
-	if err != nil {
-		return teleop.EventID{}, err
-	}
-	now = now.UTC()
-	id := teleop.EventID{
-		Session:  bridge.session,
-		Stream:   "assured-terminal",
-		Sequence: bridge.terminalSequence + 1,
-	}
-	event := teleop.CommandEvent{
-		Meta: teleop.Header{
-			ID:                id,
-			DeviceID:          bridge.device,
-			ObservedAt:        now,
-			ReceivedAt:        now,
-			PublishedAt:       now,
-			Monotonic:         monotonic,
-			ReceivedMonotonic: monotonic,
-			Causes:            append([]teleop.EventID(nil), command.Causes...),
-		},
-		Command:    command.Name,
-		Payload:    payload,
-		Authorized: command.Authorized,
-		Reason:     command.Reason,
-	}
-	if err := bridge.recorder.Record(ctx, event); err != nil {
-		return teleop.EventID{}, err
-	}
-	bridge.terminalSequence = id.Sequence
-	return id, nil
-}
-
-func evidenceAuthorized(record safety.EvidenceRecord) bool {
-	if record.Policy != nil {
-		return record.Policy.Permit && record.Decision != nil && record.Decision.Permit
-	}
-	if record.Actuator != nil {
-		return !record.Actuator.Fallback
-	}
-	if record.Decision != nil {
-		return record.Decision.Permit
-	}
-	return record.Error == ""
-}
-
-func validateDurability(status audit.EvidenceStatus, minimum uint64) error {
-	if status.Err != nil {
-		return errors.Join(ErrEvidenceNotDurable, status.Err)
-	}
-	if status.Durability != "fsync-every-record" {
-		return fmt.Errorf(
-			"%w: recorder reports %q",
-			ErrEvidenceNotDurable,
-			status.Durability,
-		)
-	}
-	if status.AcceptedEvents < minimum || status.LocallyDurableEvents < status.AcceptedEvents {
-		return fmt.Errorf(
-			"%w: accepted=%d durable=%d minimum=%d",
-			ErrEvidenceNotDurable,
-			status.AcceptedEvents,
-			status.LocallyDurableEvents,
-			minimum,
-		)
-	}
-	return nil
-}
-
-func containsEventID(ids []teleop.EventID, target teleop.EventID) bool {
-	for _, id := range ids {
-		if id == target {
-			return true
-		}
-	}
-	return false
-}
-
-// prepareConfig validates the caller's configuration and then crosses its two
-// open-ended JSON boundaries exactly once. The returned configuration contains
-// only frozen safe-state bytes and JSON-native provenance, so the Recorder and
-// Authority cannot observe different results from a stateful Marshaler.
-func prepareConfig(config Config) (Config, error) {
-	// Resolve the compatibility spelling once, before validation or callbacks.
-	// Reject dual configuration even when equal: no precedence or field merging
-	// may silently change the interlocks that are validated and recorded.
-	if config.Maritime != (safety.StrictConfig{}) {
-		if config.Safety != (safety.StrictConfig{}) {
-			return Config{}, fmt.Errorf("%w: set either Safety or Maritime, not both", ErrInvalidConfig)
-		}
-		config.Safety = config.Maritime
-		config.Maritime = safety.MaritimeConfig{}
-	}
-	if err := validateConfig(config); err != nil {
-		return Config{}, err
-	}
-	if _, exists := config.Provenance.Config[ProvenanceConfigKey]; exists {
-		return Config{}, fmt.Errorf(
-			"%w: provenance config key %q is reserved",
-			ErrInvalidConfig,
-			ProvenanceConfigKey,
-		)
-	}
-
-	safePayload, err := normalizeConfigurationJSON(
-		"engineered safe-state payload",
-		config.Authority.EngineeredSafeState.Payload,
-	)
-	if err != nil {
-		return Config{}, err
-	}
-	config.Authority.EngineeredSafeState.Payload = safePayload
-
-	provenance, err := normalizeProvenance(config.Provenance)
-	if err != nil {
-		return Config{}, err
-	}
-	checkpointEvery := config.CheckpointEvery
-	if checkpointEvery == 0 {
-		checkpointEvery = audit.DefaultCheckpointEvery
-	}
-	config.CheckpointEvery = checkpointEvery
-	config.Processors = slices.Clone(config.Processors)
-	processorTypes := make([]string, len(config.Processors))
-	for i, processor := range config.Processors {
-		processorTypes[i] = reflect.TypeOf(processor).String()
-	}
-
-	// Keep a separate slice in provenance even though both copies contain the
-	// same normalized bytes. Neither subsystem can mutate the other's payload.
-	provenanceSafePayload := append(json.RawMessage(nil), safePayload...)
-	provenance.Config[ProvenanceConfigKey] = assuredProvenanceProfile{
-		Processors: processorTypes,
-		Maritime: assuredSafetyProfile{
-			CommandTimeout:      config.Safety.CommandTimeout,
-			TransportTimeout:    config.Safety.TransportTimeout,
-			DeadMan:             config.Safety.DeadMan,
-			DeadManReactuation:  config.Safety.DeadManReactuation,
-			LoopWatchdog:        config.Safety.LoopWatchdog,
-			ArmStickTolerance:   config.Safety.ArmStickTolerance,
-			ArmTriggerTolerance: config.Safety.ArmTriggerTolerance,
-		},
-		Authority: assuredAuthorityProfile{
-			PolicyType: reflect.TypeOf(config.Authority.Policy).String(),
-			EngineeredSafeState: assuredSafeCommand{
-				Name:    config.Authority.EngineeredSafeState.Name,
-				Payload: provenanceSafePayload,
-			},
-			CommandTTL:                   config.Authority.CommandTTL,
-			RequireAppliedAcknowledgment: config.Authority.RequireAppliedAcknowledgment,
-			ClockSource:                  "system",
-		},
-		Evidence: assuredEvidenceProfile{
-			FlushEveryEvent:     true,
-			SynchronousAudit:    true,
-			PipelineAttestation: true,
-			RequiredWitness:     true,
-			CheckpointInterval:  config.CheckpointInterval,
-			CheckpointEvery:     checkpointEvery,
-			WitnessTimeout:      config.WitnessTimeout,
-			ShutdownTimeout:     config.ShutdownTimeout,
-			LivenessInterval:    assuredLivenessInterval(config.Safety),
-		},
-	}
-	config.Provenance = provenance
-	return config, nil
-}
-
-func assuredLivenessInterval(config safety.StrictConfig) time.Duration {
-	return max(config.TransportTimeout/2, time.Nanosecond)
-}
-
-func normalizeConfigurationJSON(label string, value any) (encoded json.RawMessage, err error) {
-	if value == nil {
-		return nil, nil
-	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			encoded = nil
-			err = errors.Join(
-				ErrInvalidConfig,
-				teleop.ErrCallbackPanic,
-				fmt.Errorf("%s JSON callback: %v", label, recovered),
-			)
-		}
-	}()
-	payload, marshalErr := json.Marshal(value)
-	if marshalErr != nil {
-		return nil, errors.Join(
-			ErrInvalidConfig,
-			fmt.Errorf("%s: %w", label, marshalErr),
-		)
-	}
-	return append(json.RawMessage(nil), payload...), nil
-}
-
-func normalizeProvenance(provenance audit.Provenance) (normalized audit.Provenance, err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			normalized = audit.Provenance{}
-			err = errors.Join(
-				ErrInvalidConfig,
-				teleop.ErrCallbackPanic,
-				fmt.Errorf("provenance JSON callback: %v", recovered),
-			)
-		}
-	}()
-	encoded, marshalErr := json.Marshal(provenance)
-	if marshalErr != nil {
-		return audit.Provenance{}, errors.Join(
-			ErrInvalidConfig,
-			fmt.Errorf("provenance: %w", marshalErr),
-		)
-	}
-	decoder := json.NewDecoder(bytes.NewReader(encoded))
-	decoder.UseNumber()
-	decoder.DisallowUnknownFields()
-	if decodeErr := decoder.Decode(&normalized); decodeErr != nil {
-		return audit.Provenance{}, errors.Join(
-			ErrInvalidConfig,
-			fmt.Errorf("normalize provenance: %w", decodeErr),
-		)
-	}
-	return normalized, nil
-}
-
-func validateConfig(config Config) (result error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			result = errors.Join(
-				result,
-				ErrInvalidConfig,
-				fmt.Errorf("%w: configuration callback: %v", teleop.ErrCallbackPanic, recovered),
-			)
-		}
-	}()
-	if config.EvidenceStore == nil || nilInterface(config.EvidenceStore) {
-		result = errors.Join(result, fmt.Errorf("%w: EvidenceStore is required", ErrInvalidConfig))
-	}
-	if config.Signer == nil || nilInterface(config.Signer) {
-		result = errors.Join(result, fmt.Errorf("%w: Signer is required", ErrInvalidConfig))
-	} else if key, err := signerPublicKey(config.Signer); err != nil {
-		result = errors.Join(result, fmt.Errorf("%w: Signer: %w", ErrInvalidConfig, err))
-	} else if len(key) != ed25519.PublicKeySize {
-		result = errors.Join(result, fmt.Errorf(
-			"%w: Signer must expose an Ed25519 public key",
-			ErrInvalidConfig,
-		))
-	}
-	if config.Anchor == nil || nilInterface(config.Anchor) {
-		result = errors.Join(result, fmt.Errorf("%w: external Anchor is required", ErrInvalidConfig))
-	}
-	if config.Actuator == nil || nilInterface(config.Actuator) {
-		result = errors.Join(result, fmt.Errorf("%w: Actuator is required", ErrInvalidConfig))
-	}
-	if config.Authority.Policy == nil || nilInterface(config.Authority.Policy) {
-		result = errors.Join(result, fmt.Errorf("%w: Authority.Policy is required", ErrInvalidConfig))
-	}
-	for i, processor := range config.Processors {
-		value := reflect.ValueOf(processor)
-		if !value.IsValid() || value.Kind() != reflect.Pointer || value.IsNil() {
-			result = errors.Join(result, fmt.Errorf("%w: processor %d must be a non-nil pointer instance", ErrInvalidConfig, i))
-		}
-	}
-	if err := validateProvenance(config.Provenance); err != nil {
-		result = errors.Join(result, err)
-	}
-	if config.CheckpointInterval <= 0 {
-		result = errors.Join(result, fmt.Errorf("%w: CheckpointInterval must be positive", ErrInvalidConfig))
-	}
-	if config.WitnessTimeout <= 0 {
-		result = errors.Join(result, fmt.Errorf("%w: WitnessTimeout must be positive", ErrInvalidConfig))
-	}
-	if config.ShutdownTimeout <= 0 {
-		result = errors.Join(result, fmt.Errorf("%w: ShutdownTimeout must be positive", ErrInvalidConfig))
-	}
-	if config.Authority.CommandTTL <= 0 {
-		result = errors.Join(result, fmt.Errorf("%w: command TTL must be positive", ErrInvalidConfig))
-	}
-	if config.Authority.EngineeredSafeState.Name == "" {
-		result = errors.Join(result, fmt.Errorf(
-			"%w: engineered safe-state command name is required",
-			ErrInvalidConfig,
-		))
-	}
-	if !config.Authority.RequireAppliedAcknowledgment {
-		result = errors.Join(result, fmt.Errorf(
-			"%w: Authority.RequireAppliedAcknowledgment must be enabled",
-			ErrInvalidConfig,
-		))
-	}
-	if config.Authority.Now != nil {
-		result = errors.Join(result, fmt.Errorf(
-			"%w: Authority.Now must be nil; Assured requires the system clock",
-			ErrInvalidConfig,
-		))
-	}
-	for _, deadline := range []struct {
-		name  string
-		value time.Duration
-	}{
-		{name: "command timeout", value: config.Safety.CommandTimeout},
-		{name: "transport timeout", value: config.Safety.TransportTimeout},
-		{name: "loop watchdog", value: config.Safety.LoopWatchdog},
-		{name: "dead-man re-actuation", value: config.Safety.DeadManReactuation},
-		{name: "shutdown timeout", value: config.ShutdownTimeout},
-	} {
-		if deadline.value > 0 && config.Authority.CommandTTL > deadline.value {
-			result = errors.Join(result, fmt.Errorf(
-				"%w: command TTL %s exceeds %s %s",
-				ErrInvalidConfig,
-				config.Authority.CommandTTL,
-				deadline.name,
-				deadline.value,
-			))
-		}
-	}
-	if _, err := safety.NewStrict(config.Safety); err != nil {
-		result = errors.Join(result, ErrInvalidConfig, err)
-	}
-	return result
-}
-
-func validateProvenance(provenance audit.Provenance) error {
-	var missing []string
-	for _, field := range []struct {
-		name  string
-		value string
-	}{
-		{name: "application", value: provenance.Application},
-		{name: "application_version", value: provenance.ApplicationVersion},
-		{name: "operator", value: provenance.Operator},
-		{name: "authorization", value: provenance.Authorization},
-	} {
-		if field.value == "" {
-			missing = append(missing, field.name)
-		}
-	}
-	if len(provenance.Config) == 0 {
-		missing = append(missing, "config")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("%w: incomplete provenance fields %v", ErrInvalidConfig, missing)
-	}
-	return nil
-}
-
 func validateDescriptor(descriptor teleop.Descriptor) error {
 	if descriptor.Capability.AuditGrade != teleop.AuditExactBackendStream {
 		return fmt.Errorf(
@@ -1161,6 +601,19 @@ func validateDescriptor(descriptor teleop.Descriptor) error {
 	return nil
 }
 
+func transportReady(controller *teleop.Controller, timeout time.Duration) (bool, error) {
+	_, meta, err := controllerSnapshot(controller)
+	if err != nil {
+		return false, err
+	}
+	now, err := controllerMonotonic(controller)
+	if err != nil {
+		return false, err
+	}
+	age, ok := meta.IndependentTransportAge(now)
+	return meta.Connected && ok && age < timeout, nil
+}
+
 func waitForTransport(
 	ctx context.Context,
 	controller *teleop.Controller,
@@ -1171,11 +624,11 @@ func waitForTransport(
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		_, meta, snapshotErr := controllerSnapshot(controller)
-		if snapshotErr != nil {
-			return errors.Join(ErrTransportUnverifiable, snapshotErr)
+		ready, err := transportReady(controller, timeout)
+		if err != nil {
+			return errors.Join(ErrTransportUnverifiable, err)
 		}
-		if meta.TransportSilenceVerifiable && meta.TransportCheckSequence > 0 && meta.Connected {
+		if ready {
 			return nil
 		}
 		select {

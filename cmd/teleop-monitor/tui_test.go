@@ -191,7 +191,7 @@ func TestMonitorModelPlacesHapticsBeforePrimaryPanels(t *testing.T) {
 		if haptics < 0 || input < 0 || events < 0 {
 			t.Fatalf("width %d omitted a primary section", width)
 		}
-		if !(haptics < input && haptics < events) {
+		if haptics >= input || haptics >= events {
 			t.Fatalf(
 				"width %d section order does not place haptics before both primary panels",
 				width,

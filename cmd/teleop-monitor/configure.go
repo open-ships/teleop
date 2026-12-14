@@ -53,8 +53,8 @@ func configureController(ctx context.Context, provider *generic.Provider, profil
 	if err := saveNewMapping(path, mapping); err != nil {
 		return err
 	}
-	fmt.Fprintf(output, "Saved %s.\nRun teleop-monitor --mapping %q --provider generic\n", terminalText(path), path)
-	return nil
+	_, err = fmt.Fprintf(output, "Saved %s.\nRun teleop-monitor --mapping %q --provider generic\n", terminalText(path), path)
+	return err
 }
 
 type rawControllerOpener interface {
@@ -73,7 +73,9 @@ func mapController(ctx context.Context, provider rawControllerOpener, profile pr
 func learnMapping(ctx context.Context, source generic.RawSource, profile profiles.Profile, input io.Reader, output io.Writer) (generic.Mapping, error) {
 	// Use the open handle's identity in case discovery raced a reconnect.
 	device := source.Device()
-	fmt.Fprintf(output, "Configure %s for %s.\nRelease all controls, then press Enter. Ctrl-C cancels.\n", terminalText(device.Descriptor.Name), terminalText(profile.ID))
+	if _, err := fmt.Fprintf(output, "Configure %s for %s.\nRelease all controls, then press Enter. Ctrl-C cancels.\n", terminalText(device.Descriptor.Name), terminalText(profile.ID)); err != nil {
+		return generic.Mapping{}, err
+	}
 	if err := setupEnter(ctx, input); err != nil {
 		return generic.Mapping{}, err
 	}
@@ -91,13 +93,17 @@ func learnMapping(ctx context.Context, source generic.RawSource, profile profile
 	}
 	mapping := generic.NewMapping(device, profile)
 	for index, control := range profile.Controls {
-		fmt.Fprintf(output, "[%d/%d] Press and hold %s…\n", index+1, len(profile.Controls), terminalText(control.Label))
-		binding, err := learnControl(ctx, source, baseline, control.ID, mapping.Bindings)
+		if _, err := fmt.Fprintf(output, "[%d/%d] Press and hold %s…\n", index+1, len(profile.Controls), terminalText(control.Label)); err != nil {
+			return generic.Mapping{}, err
+		}
+		binding, err := learnControl(ctx, source, baseline, control.ID, mapping.Bindings, output)
 		if err != nil {
 			return generic.Mapping{}, fmt.Errorf("learn %s: %w", control.Label, err)
 		}
 		mapping.Bindings = append(mapping.Bindings, binding)
-		fmt.Fprintln(output, "  Captured. Release it.")
+		if _, err := fmt.Fprintln(output, "  Captured. Release it."); err != nil {
+			return generic.Mapping{}, err
+		}
 		if err := waitReleased(ctx, source, baseline); err != nil {
 			return generic.Mapping{}, err
 		}
@@ -134,9 +140,13 @@ func readSetupLine(ctx context.Context, input io.Reader) (string, error) {
 
 // Require a stable press for 40 ms to avoid learning a transient or ambiguous
 // multi-button press. Each step is bounded and respects cancellation.
-func learnControl(ctx context.Context, source generic.RawSource, baseline generic.RawState, target teleop.ControlID, previous []generic.Binding) (generic.Binding, error) {
+func learnControl(
+	ctx context.Context, source generic.RawSource, baseline generic.RawState,
+	target teleop.ControlID, previous []generic.Binding, output io.Writer,
+) (generic.Binding, error) {
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	device := source.Device()
 	var candidate generic.Binding
 	var since time.Time
 	for {
@@ -144,8 +154,19 @@ func learnControl(ctx context.Context, source generic.RawSource, baseline generi
 		if err != nil {
 			return generic.Binding{}, err
 		}
-		binding, err := generic.DetectBinding(source.Device(), baseline, raw, target)
+		binding, err := generic.DetectBinding(device, baseline, raw, target)
 		if err != nil {
+			if errors.Is(err, teleop.ErrInvalidState) || errors.Is(err, generic.ErrInvalidBaseline) {
+				return generic.Binding{}, err
+			}
+			if errors.Is(err, generic.ErrAmbiguousInput) {
+				if _, err := fmt.Fprintln(output, "  More than one direction or button detected. Release all controls and retry this step."); err != nil {
+					return generic.Binding{}, err
+				}
+				if err := waitReleased(ctx, source, baseline); err != nil {
+					return generic.Binding{}, err
+				}
+			}
 			since = time.Time{}
 			continue
 		}
@@ -203,29 +224,33 @@ func waitReleased(ctx context.Context, source generic.RawSource, baseline generi
 	}
 }
 
-// Write fully before linking into place. An existing mapping is never replaced,
-// even if it appears after setup starts. The temporary file shares the target
-// directory so the link is atomic and does not cross filesystems.
+// Write and sync a temporary file in the target directory so publication
+// cannot expose a partial profile or cross filesystems. The caller chooses
+// between a new export (link) and replacing a cached identity (rename).
+func stageMapping(dir, pattern string, mapping generic.Mapping) (string, error) {
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	temp := file.Name()
+	err = generic.SaveMapping(file, mapping)
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(temp))
+	}
+	return temp, nil
+}
+
 func saveNewMapping(path string, mapping generic.Mapping) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".teleop-mapping-*")
+	temp, err := stageMapping(filepath.Dir(path), ".teleop-mapping-*", mapping)
 	if err != nil {
 		return err
 	}
-	temp := file.Name()
-	defer os.Remove(temp)
-	if err := generic.SaveMapping(file, mapping); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
+	// Never replace a user's export, even if it appeared during setup.
 	if err := os.Link(temp, path); err != nil {
-		return fmt.Errorf("save mapping without replacing an existing file: %w", err)
+		return errors.Join(fmt.Errorf("save mapping without replacing an existing file: %w", err), os.Remove(temp))
 	}
-	return nil
+	return os.Remove(temp)
 }

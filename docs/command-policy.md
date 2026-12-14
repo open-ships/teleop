@@ -20,9 +20,11 @@ Scalar values use canonical finite float64 JSON (`encoding/json` applied to
 `policy.Scalar`), rejecting lossy integer rounding, underflow and noncanonical
 spellings such as `1.0` instead of `1`. Other-system encoders must preserve this
 representation rather than relying on a different numeric interpretation.
-Every live command needs a known acknowledged baseline. Expired or uncertain
-live output is not assumed to remain the baseline; an acknowledged safe
-transaction must re-establish it.
+Every live command needs a known acknowledged baseline. Authority checks a
+live predecessor at evaluation and again after evidence and clock callbacks.
+Expiry at either boundary invalidates the transition. An acknowledged safe
+transaction must re-establish the baseline. Recompute the next request from
+the current state and policy.
 
 Reference payload shape (illustrative simulation values only):
 
@@ -64,7 +66,12 @@ a real-time timer, physical feedback or hardware watchdog**.
 
 Its in-process `Actuator` adapter fits the existing `safety.Actuator` seam. The
 sender signs the exact payload bytes, session, sequence, lease, evidence IDs,
-boot epoch and independent operator grant. Startup requires a sequence-one
+boot epoch and, for live commands, the independent operator grant. Fallback
+omits the live grant, even if the caller supplied one in its context. The sender
+still signs the approved safe command. A name-only command has an absent payload,
+which is distinct from explicit JSON `null`.
+
+Startup requires a sequence-one
 safe bootstrap. Receiver restart needs a fresh epoch obtained over an
 authenticated channel; a new session cannot steal an existing boot-session.
 Receipt never starts a fresh TTL: expiry is reduced by the configured worst

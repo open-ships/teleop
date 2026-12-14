@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -63,7 +64,7 @@ func TestControllerAttestsExactSealedPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer controller.Close()
+	defer testutil.Close(t, controller)
 	if err := controller.AttestPipeline(attestation); err != nil {
 		t.Fatalf("AttestPipeline: %v", err)
 	}
@@ -97,7 +98,7 @@ func TestControllerAttestationDetectsPostSealOverride(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer controller.Close()
+		defer testutil.Close(t, controller)
 		if err := controller.AttestPipeline(attestation); !errors.Is(
 			err,
 			teleop.ErrPipelineAttestation,
@@ -108,7 +109,8 @@ func TestControllerAttestationDetectsPostSealOverride(t *testing.T) {
 }
 
 func TestControllerAttestationRejectsUnsafeEffectiveOptions(t *testing.T) {
-	contextKey := struct{}{}
+	type attestationKey struct{}
+	contextKey := attestationKey{}
 	for _, test := range []struct {
 		name   string
 		option teleop.OpenOption
@@ -159,7 +161,7 @@ func TestControllerAttestationRejectsUnsafeEffectiveOptions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer controller.Close()
+			defer testutil.Close(t, controller)
 			if err := controller.AttestPipeline(attestation); !errors.Is(
 				err,
 				teleop.ErrPipelineAttestation,

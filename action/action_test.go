@@ -2,6 +2,7 @@ package action_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -257,3 +258,72 @@ func (processing *testProcessingContext) NewHeader(
 }
 
 func (*testProcessingContext) Now() time.Time { return time.Unix(100, 0) }
+
+// Standalone fan-out should allow one application handler to modify its
+// result without changing the other handler's input.
+func TestActionVectorOwnership(t *testing.T) {
+	m := action.New(action.OnStick("cursor", teleop.LeftStick), action.OnStick("debug", teleop.LeftStick))
+	src := teleop.StickEvent{
+		Meta:  teleop.Header{ID: teleop.EventID{Session: teleop.SessionID{1}, Stream: "input", Sequence: 1}},
+		Stick: teleop.LeftStick, Position: teleop.Stick{X: 0.25},
+	}
+	events := m.Map(src)
+	if len(events) != 2 || events[0].Value.Vector == nil || events[1].Value.Vector == nil {
+		t.Fatal("two vector actions expected")
+	}
+	events[0].Value.Vector.X = 0.75
+	if events[1].Value.Vector.X != src.Position.X {
+		t.Errorf("mutating %s changed %s from %v to %v", events[0].Action, events[1].Action, src.Position.X, events[1].Value.Vector.X)
+	}
+}
+
+func TestStandaloneActionTime(t *testing.T) {
+	e := teleop.ButtonEvent{Button: teleop.ButtonFaceSouth, Pressed: true, Meta: teleop.Header{ReceivedMonotonic: 300 * time.Millisecond}}
+	e.Meta.Monotonic = 320 * time.Millisecond
+	e.Phase = teleop.PhasePressed
+	m := action.New(action.OnButton("play", e.Button, e.Phase))
+	got := m.Map(e)[0].Meta
+	if got.Monotonic != e.Meta.Monotonic || got.ReceivedMonotonic != e.Meta.ReceivedMonotonic {
+		t.Fatalf("standalone action lost timing, Monotonic=%s ReceivedMonotonic=%s", got.Monotonic, got.ReceivedMonotonic)
+	}
+}
+
+func TestCheckedMapperRejectsInvalidBinding(t *testing.T) {
+	if m, err := action.NewChecked(action.OnStick("invalid", "unknown")); m != nil || err == nil {
+		t.Fatalf("got %v, %v", m, err)
+	}
+}
+
+func TestConcurrentStandaloneBatchesPreserveBindingOrder(t *testing.T) {
+	const size = 137 // exercise overflow beyond the local match storage
+	const callers = 16
+	control := teleop.ButtonFaceSouth
+	bindings := make([]action.Binding, size)
+	for i := range bindings {
+		bindings[i] = action.OnButton(action.ID(fmt.Sprintf("action-%d", i)), control, teleop.PhasePressed)
+	}
+	m := action.New(bindings...)
+	results := make(chan []action.Event, callers)
+	for i := range callers {
+		go func() {
+			results <- m.Map(teleop.ButtonEvent{Meta: teleop.Header{ID: teleop.EventID{Session: teleop.SessionID{1}, Stream: "input", Sequence: uint64(i + 1)}}, Button: control, Phase: teleop.PhasePressed, Pressed: true})
+		}()
+	}
+	var seen [callers*size + 1]bool
+	for range callers {
+		batch := <-results
+		if len(batch) != size {
+			t.Fatalf("got %d matches", len(batch))
+		}
+		for index, event := range batch {
+			seq := event.Meta.ID.Sequence
+			if seq == 0 || seq > callers*size || seen[seq] || seq != batch[0].Meta.ID.Sequence+uint64(index) {
+				t.Fatalf("duplicate, missing or reordered ID at %d: %v", index, event.Meta.ID)
+			}
+			seen[seq] = true
+			if event.Action != bindings[index].Action || len(event.Meta.Causes) != 1 || event.Meta.Causes[0] != batch[0].Meta.Causes[0] {
+				t.Fatalf("binding or parent mismatch at %d", index)
+			}
+		}
+	}
+}

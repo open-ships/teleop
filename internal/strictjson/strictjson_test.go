@@ -31,3 +31,18 @@ func TestObjectRequiresExactCaseSensitiveNonNullFields(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestObjectWithOptionalChecksSpellingAndNulls(t *testing.T) {
+	for input, wantOK := range map[string]bool{
+		`{"key":"ok"}`:               true,
+		`{"key":"ok","extra":"ok"}`:  true,
+		`{"key":"ok","extra":null}`:  false,
+		`{"key":"ok","EXTRA":1}`:     false,
+		`{"key":"ok","KEY":"alias"}`: false,
+		`{"extra":"ok"}`:             false,
+	} {
+		if _, err := ObjectWithOptional([]byte(input), []string{"key"}, "extra"); (err == nil) != wantOK {
+			t.Errorf("%s: %v", input, err)
+		}
+	}
+}

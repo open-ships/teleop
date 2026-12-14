@@ -64,14 +64,28 @@ func (c *Controller) SetRumble(ctx context.Context, rumble Rumble) (err error) {
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: input source rumble: %v", ErrCallbackPanic, recovered)
+			err = fmt.Errorf("%w: input source rumble", ErrCallbackPanic)
 		}
 	}()
 	if err := output.SetRumble(ctx, rumble); err != nil {
-		return fmt.Errorf("set controller rumble: %w", err)
+		// The source owns the error methods. Preserve its identity without
+		// formatting it under rumbleMu or during ordered session shutdown.
+		return &rumbleFailure{cause: err}
 	}
 	return nil
 }
+
+type rumbleFailure struct{ cause error }
+
+func (e *rumbleFailure) Error() string {
+	switch e.cause {
+	case context.Canceled, context.DeadlineExceeded:
+		return "set controller rumble: " + e.cause.Error()
+	}
+	return "set controller rumble: source output failed"
+}
+
+func (e *rumbleFailure) Unwrap() error { return e.cause }
 
 func validateRumble(rumble Rumble) error {
 	for _, motor := range []struct {

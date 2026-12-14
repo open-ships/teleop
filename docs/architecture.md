@@ -50,6 +50,29 @@ sinks as canonical input.
 The core module does not pair devices. Bluetooth, USB, and Xbox Wireless
 connections are managed by the host operating system.
 
+## Where the ordering rules live
+
+The controller run loop orders input, commands, timer advances and shutdown.
+[Publication](../publication.go) owns the published event prefix, sink
+admission, snapshot commit and subscriber visibility. [Sink workers](../sink.go)
+own callback deadlines and FIFO drain. [Subscriptions](../subscription.go)
+own queue capacity and loss accounting. [Transport sampling](../transport.go)
+tracks completed independent checks. Gesture recognition uses
+`Controller.InputMonotonic` to avoid advancing past queued input. The Guard
+continues to use `Monotonic` for watchdogs.
+
+[Apply](../safety/apply.go) decides whether a command may run and whether
+recovery requires re-arming. [Actuation](../safety/actuation.go) owns the
+acknowledged baseline, sequence, lease, transfer and receipt. External
+[callbacks](../safety/callbacks.go) have separate gates and budgets.
+[Assured evidence](../assured/evidence.go) translates those decisions into
+causal command records.
+
+The [recorder](../audit/recorder.go) writes the log. [Chain hashing](../audit/chain.go)
+and [checkpoint progress](../audit/checkpoint.go) are separate from the
+[streaming verifier](../audit/verify.go), which checks external bytes and
+controls release of the signed prefix.
+
 ## Event guarantee
 
 Every observation delivered by an `InputSource` is accepted into each bounded

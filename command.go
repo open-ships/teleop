@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 )
 
 // Command describes a command an application issued to the system under
@@ -60,7 +61,8 @@ type commandResult struct {
 // MarshalJSON method; callers must bound that work. A full queue returns
 // ErrPipelineOverflow immediately; a safety-critical caller
 // should treat that error as a fault and inhibit output, because the command
-// it just issued is not in the record.
+// it just issued is not in the record. Cancellation is checked again after
+// serialization. Once admitted, a command cannot be retracted.
 func (c *Controller) RecordCommand(ctx context.Context, command Command) error {
 	request, err := c.prepareCommand(ctx, command, false)
 	if err != nil {
@@ -72,6 +74,9 @@ func (c *Controller) RecordCommand(ctx context.Context, command Command) error {
 	// than leaving an accepted request stranded until some unrelated Snapshot or
 	// Subscribe call.
 	c.start()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	accepted, open, _ := c.tryEnqueueCommand(request)
 	if accepted {
 		return nil
@@ -105,6 +110,9 @@ func (c *Controller) RecordCommandSync(ctx context.Context, command Command) (Ev
 
 	c.start()
 	for {
+		if err := ctx.Err(); err != nil {
+			return EventID{}, err
+		}
 		accepted, open, space := c.tryEnqueueCommand(request)
 		if accepted {
 			break
@@ -171,6 +179,9 @@ func (c *Controller) tryEnqueueCommand(
 	case c.external <- request:
 		return true, true, nil
 	default:
+		if request.response != nil && c.commandSpace == nil {
+			c.commandSpace = make(chan struct{})
+		}
 		return false, true, c.commandSpace
 	}
 }
@@ -189,12 +200,15 @@ func (c *Controller) prepareCommand(
 	if command.Name == "" {
 		return commandRequest{}, fmt.Errorf("%w: command name is empty", ErrInvalidState)
 	}
-	if err := c.validateCommandCauses(command.Causes); err != nil {
+	if !utf8.ValidString(command.Name) || !utf8.ValidString(command.Reason) {
+		return commandRequest{}, fmt.Errorf("%w: invalid UTF-8 in command text", ErrInvalidState)
+	}
+	if err := c.ValidateCommandCauses(command.Causes); err != nil {
 		return commandRequest{}, err
 	}
 	var payload json.RawMessage
 	if command.Payload != nil {
-		encoded, err := json.Marshal(command.Payload)
+		encoded, err := marshalCommandPayload(command.Payload)
 		if err != nil {
 			return commandRequest{}, fmt.Errorf("marshal command payload: %w", err)
 		}
@@ -213,6 +227,22 @@ func (c *Controller) prepareCommand(
 	return request, nil
 }
 
+// RawMessage and custom marshalers can return quoted bytes that the JSON
+// syntax checker accepts even when the encoded payload is not valid UTF-8.
+func marshalCommandPayload(value any) (data []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			data = nil
+			err = ErrCallbackPanic
+		}
+	}()
+	data, err = json.Marshal(value)
+	if err == nil && !utf8.Valid(data) {
+		return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalidState)
+	}
+	return data, err
+}
+
 func (c *Controller) closedError() error {
 	if err := c.Err(); err != nil {
 		return err
@@ -220,7 +250,10 @@ func (c *Controller) closedError() error {
 	return ErrClosed
 }
 
-func (c *Controller) validateCommandCauses(causes []EventID) error {
+// ValidateCommandCauses checks that every supplied cause belongs to the
+// controller's published prefix. A successful check remains valid for the
+// lifetime of this controller. Recording a command repeats the check.
+func (c *Controller) ValidateCommandCauses(causes []EventID) error {
 	if len(causes) == 0 {
 		return nil
 	}
@@ -242,6 +275,18 @@ func (c *Controller) validateCommandCauses(causes []EventID) error {
 }
 
 func (c *Controller) handleCommand(request commandRequest) error {
+	// A synchronous command is also a barrier for initial replay loss
+	// observed before the caller queued the command.
+	if request.response != nil {
+		select {
+		case <-c.lossReady:
+			if err := c.flushLatchLoss(); err != nil {
+				request.response <- commandResult{err: err}
+				return err
+			}
+		default:
+		}
+	}
 	event := CommandEvent{
 		Meta: c.nextHeaderAt(
 			"command",
@@ -264,4 +309,63 @@ func (c *Controller) handleCommand(request commandRequest) error {
 		request.response <- commandResult{id: event.Meta.ID, err: err}
 	}
 	return err
+}
+
+func (c *Controller) closeCommandAdmission() {
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
+	if !c.commandAccepting {
+		return
+	}
+	c.commandAccepting = false
+	close(c.commandClosed)
+}
+
+func (c *Controller) signalCommandSpace() {
+	c.commandMu.Lock()
+	defer c.commandMu.Unlock()
+	if !c.commandAccepting {
+		return
+	}
+	if c.commandSpace != nil {
+		close(c.commandSpace)
+		c.commandSpace = nil
+	}
+}
+
+// drainCommands publishes every command already accepted into the queue. It
+// uses terminal dispatch because the pipeline is shutting down and a failed
+// sink must not suppress delivery of the remainder.
+func (c *Controller) drainCommands() {
+	for {
+		select {
+		case request := <-c.external:
+			event := CommandEvent{
+				Meta: c.nextHeaderAt(
+					"command",
+					request.issuedAt,
+					request.issuedAt,
+					0,
+					request.command.Causes,
+					false,
+				),
+				Command:    request.command.Name,
+				Payload:    request.payload,
+				Authorized: request.command.Authorized,
+				Reason:     request.command.Reason,
+			}
+			c.publishTerminal(event)
+			if request.response != nil {
+				request.response <- commandResult{
+					id: event.Meta.ID,
+					err: errors.Join(
+						ErrCommandPublicationUncertain,
+						ErrClosed,
+					),
+				}
+			}
+		default:
+			return
+		}
+	}
 }

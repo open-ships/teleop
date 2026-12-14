@@ -249,3 +249,41 @@ func TestMappingCacheKeepsValidDevicesWhenOneFileIsCorrupt(t *testing.T) {
 		t.Fatalf("explicit mapping failed to override cache: %+v", loaded)
 	}
 }
+
+type unavailableTerminal struct{}
+
+func (unavailableTerminal) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+func TestPromptFailureStopsBeforeWaitingForInput(t *testing.T) {
+	pad := newSetupPad("test")
+	d := pad.Device().Descriptor
+	out := unavailableTerminal{}
+	if _, err := chooseController(t.Context(), []teleop.Descriptor{d}, "", true, strings.NewReader("1\n"), out); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("picker error = %v", err)
+	}
+	store := mappingStore{directory: t.TempDir()}
+	if _, err := prepareGenericMapping(t.Context(), pad, d, profiles.SNES, store, true, strings.NewReader(""), out); !errors.Is(err, io.ErrClosedPipe) || pad.opens != 0 {
+		t.Fatalf("setup error = %v, opens = %d", err, pad.opens)
+	}
+	if _, err := learnMapping(t.Context(), pad, profiles.SNES, strings.NewReader(""), out); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("instructions error = %v", err)
+	}
+}
+
+func TestFailedCacheRenameRemovesStagedProfile(t *testing.T) {
+	pad := newSetupPad("test")
+	mapping := generic.NewMapping(pad.Device(), profiles.SNES)
+	mapping.Bindings = []generic.Binding{{Control: teleop.ButtonFaceSouth, Input: "button:0", Mode: generic.Button}}
+	store := mappingStore{directory: t.TempDir()}
+	occupied := filepath.Join(store.directory, mappingKey(mapping)+".json")
+	if err := os.Mkdir(occupied, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.save(mapping); err == nil {
+		t.Fatal("cache overwrite succeeded on a directory")
+	}
+	entries, err := os.ReadDir(store.directory)
+	if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(occupied) || !entries[0].IsDir() {
+		t.Fatalf("unexpected cache contents after failed save: %v, %v", entries, err)
+	}
+}

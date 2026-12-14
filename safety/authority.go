@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/open-ships/teleop"
 )
@@ -147,6 +148,9 @@ type EvidenceRecord struct {
 	ParentID   EvidenceID       `json:"parent_id,omitempty"`
 	DecisionID EvidenceID       `json:"decision_id,omitempty"`
 	Causes     []teleop.EventID `json:"causes,omitempty"`
+	// RejectedCauses retains a rejected application-supplied list as
+	// diagnostics only. These IDs are never parents of the evidence record.
+	RejectedCauses []teleop.EventID `json:"rejected_causes,omitempty"`
 
 	Lifecycle      *LifecycleEvidence      `json:"lifecycle,omitempty"`
 	Decision       *Decision               `json:"decision,omitempty"`
@@ -162,6 +166,7 @@ type EvidenceRecord struct {
 // Clone returns an isolated record suitable for retaining asynchronously.
 func (record EvidenceRecord) Clone() EvidenceRecord {
 	record.Causes = slices.Clone(record.Causes)
+	record.RejectedCauses = slices.Clone(record.RejectedCauses)
 	if record.Policy != nil {
 		value := record.Policy.Clone()
 		record.Policy = &value
@@ -288,6 +293,8 @@ type AuthorityConfig struct {
 	// must authenticate it and derive it from the receiving system.
 	RequireAppliedAcknowledgment bool
 	// Now is a deterministic wall-clock seam for evidence and lease envelopes.
+	// It may use a different epoch from the host. Grants and acknowledgments
+	// must use that same time base. Elapsed host time also bounds live leases.
 	// Safety input freshness remains on the Guard's monotonic controller clock.
 	Now func() time.Time
 }
@@ -333,9 +340,7 @@ type Authority struct {
 	requireAppliedAcknowledgment bool
 	policy                       CommandPolicy
 	policyCall                   chan struct{}
-	previousApplied              *EncodedCommand // serial protects the acknowledged baseline.
-	previouslyAppliedAt          time.Time
-	previousLiveExpiry           time.Time
+	baseline                     acknowledgedBaseline // protected by serial
 
 	processor *authorityProcessor
 	serial    chan struct{}
@@ -348,6 +353,7 @@ type Authority struct {
 	safeAwaitCall chan struct{}
 
 	stateMu       sync.Mutex
+	evidenceFault error
 	source        AuthoritySource
 	session       teleop.SessionID
 	bound         bool
@@ -587,203 +593,6 @@ func (authority *Authority) Close(ctx context.Context) error {
 	return authority.safeLifecycle(ctx, LifecycleClose, "authority shutdown", true)
 }
 
-// Apply is the sole safe command-application path. It owns Guard evaluation,
-// durable decision and intent recording, actuator sequencing and expiry,
-// acknowledgement, outcome evidence, fallback, and loop heartbeat.
-func (authority *Authority) Apply(
-	ctx context.Context,
-	request ApplyRequest,
-) (ApplyResult, error) {
-	if err := validContext(ctx); err != nil {
-		return ApplyResult{}, err
-	}
-	requested, err := encodeCommand(request.Intent)
-	if err != nil {
-		failureDetail := boundedFailureDetail(
-			fmt.Sprintf("invalid command intent %q", request.Intent.Name),
-			err,
-		)
-		if acquireErr := authority.acquireSafety(ctx); acquireErr != nil {
-			return ApplyResult{}, errors.Join(err, acquireErr)
-		}
-		defer authority.release()
-		// Invalid input must not become a back door around lifecycle state. In
-		// particular, Close is terminal: even a malformed later request may not
-		// cause another actuator transmission.
-		if readyErr := authority.requireReady(); readyErr != nil {
-			return ApplyResult{}, errors.Join(err, readyErr)
-		}
-		authority.inhibit(failureDetail)
-		fallback, fallbackErr := authority.executeFallbackLocked(
-			ctx,
-			Decision{State: StateSafe, Reasons: []Reason{ReasonOperator}},
-			request.Causes,
-			failureDetail,
-		)
-		return fallback, errors.Join(err, fallbackErr)
-	}
-	request.Causes = slices.Clone(request.Causes)
-
-	if err := authority.acquire(ctx); err != nil {
-		return ApplyResult{Requested: requested}, err
-	}
-	defer authority.release()
-
-	opCtx, cancel, decision, activeID, err := authority.beginApply(ctx)
-	if err != nil {
-		return ApplyResult{Requested: requested}, err
-	}
-	defer func() {
-		cancel()
-		authority.endApply(activeID)
-	}()
-	request.Causes = authority.withDecisionInputCause(request.Causes, decision)
-
-	var policyDecision *PolicyDecision
-	if decision.Permit && authority.policy != nil {
-		value, policyErr := authority.evaluatePolicy(opCtx, requested, decision)
-		policyDecision = &value
-		if policyErr != nil {
-			authority.markActiveFallback(activeID)
-			authority.inhibit("command policy refused intent")
-			// Retain the exact refused command and grant independently of a
-			// cancelled evaluation. Evidence failure never suppresses fallback.
-			evidenceCtx, cancelEvidence := authority.safetyContext(ctx)
-			_, evidenceErr := authority.recordPolicyDecision(evidenceCtx, decision, request.Causes, requested, value, policyErr.Error())
-			cancelEvidence()
-			fallback, fallbackErr := authority.executeFallbackLocked(ctx, Decision{State: StateSafe, Reasons: []Reason{ReasonOperator}}, request.Causes, "command policy refused intent")
-			fallback.Requested, fallback.Policy = requested, policyDecision
-			return fallback, errors.Join(ErrCommandPolicy, policyErr, evidenceErr, fallbackErr)
-		}
-		limitedCtx, cancelPolicy := context.WithDeadline(opCtx, value.ExpiresAt)
-		defer cancelPolicy()
-		opCtx = limitedCtx
-	}
-	var decisionID EvidenceID
-	var decisionErr error
-	if policyDecision != nil {
-		decisionID, decisionErr = authority.recordPolicyDecision(opCtx, decision, request.Causes, requested, *policyDecision, request.Detail)
-	} else {
-		decisionID, decisionErr = authority.recordDecision(opCtx, decision, request.Causes, request.Detail)
-	}
-	if decisionErr != nil {
-		authority.markActiveFallback(activeID)
-		authority.inhibit("decision evidence unavailable")
-		fallback, fallbackErr := authority.executeFallbackLocked(
-			ctx,
-			decision,
-			request.Causes,
-			"decision evidence unavailable",
-		)
-		fallback.Requested = requested
-		fallback.Policy = policyDecision
-		return fallback, errors.Join(decisionErr, fallbackErr)
-	}
-
-	selected := requested
-	fallback := !decision.Permit
-	reason := request.Detail
-	if fallback {
-		selected = authority.safe.Clone()
-		reason = decisionReason(decision)
-	}
-	result, applyErr := authority.executeLocked(
-		opCtx,
-		requested,
-		selected,
-		decision,
-		decisionID,
-		request.Causes,
-		fallback,
-		reason,
-	)
-	result.Policy = policyDecision
-	if applyErr != nil {
-		if fallback {
-			authority.inhibit("engineered safe state failed")
-			return result, applyErr
-		}
-		authority.markActiveFallback(activeID)
-		failureReason := "requested command outcome uncertain"
-		fallbackDecision := decision
-		fallbackCauses := request.Causes
-		authority.stateMu.Lock()
-		current := authority.guard.Evaluate()
-		authority.stateMu.Unlock()
-		if errors.Is(applyErr, ErrAuthorityRevoked) ||
-			!sameDecisionInput(decision, current) {
-			applyErr = errors.Join(applyErr, ErrAuthorityRevoked)
-			failureReason = "authority revoked before actuator send"
-			fallbackDecision = current
-			fallbackCauses = authority.withDecisionInputCause(fallbackCauses, current)
-		}
-		// Supersession after a completed evidence barrier and before Send is not
-		// actuator uncertainty. Preserve standing arm only on that proven path;
-		// the Guard still owns latching interlock faults and operator revocation.
-		superseded := errors.Is(applyErr, ErrIntentSuperseded) &&
-			!errors.Is(applyErr, ErrEvidence) && !errors.Is(applyErr, ErrEvidenceIdentity)
-		if !superseded {
-			authority.inhibit(failureReason)
-		}
-		safeResult, safeErr := authority.executeFallbackLocked(
-			ctx,
-			fallbackDecision,
-			fallbackCauses,
-			failureReason,
-		)
-		result.FallbackSequence = safeResult.CommandSequence
-		result.FallbackAcknowledged = safeResult.Acknowledgment != nil &&
-			safeResult.Acknowledgment.Accepted
-		if superseded {
-			if safeErr != nil || !result.FallbackAcknowledged {
-				authority.inhibit("superseded intent fallback failed")
-			} else {
-				authority.stateMu.Lock()
-				authority.guard.Heartbeat()
-				authority.stateMu.Unlock()
-			}
-		}
-		return result, errors.Join(applyErr, safeErr)
-	}
-
-	if fallback {
-		// A successfully acknowledged safe command establishes that the control loop
-		// completed the configured adapter transaction, even though operator output
-		// remains inhibited. It does not establish the actuator's physical state.
-		authority.stateMu.Lock()
-		authority.guard.Heartbeat()
-		authority.stateMu.Unlock()
-		return result, nil
-	}
-
-	// Serialize the final authority check with EmergencyStop. Either the check
-	// and heartbeat happen first, after which the stop sends a newer fallback,
-	// or the stop happens first and this command is immediately superseded.
-	authority.stateMu.Lock()
-	current := authority.guard.Evaluate()
-	if sameDecisionInput(decision, current) {
-		authority.guard.Heartbeat()
-		authority.stateMu.Unlock()
-		return result, nil
-	}
-	authority.stateMu.Unlock()
-
-	authority.markActiveFallback(activeID)
-	revokedCauses := authority.withDecisionInputCause(request.Causes, current)
-	// executeFallbackLocked records the current decision and links its intent;
-	// a separate unparented duplicate decision would remain an unfinished chain.
-	safeResult, safeErr := authority.executeFallbackLocked(
-		ctx,
-		current,
-		revokedCauses,
-		"authority changed after actuator acknowledgement",
-	)
-	result.FallbackSequence = safeResult.CommandSequence
-	result.FallbackAcknowledged = safeResult.Acknowledgment != nil &&
-		safeResult.Acknowledgment.Accepted
-	return result, errors.Join(ErrAuthorityRevoked, safeErr)
-}
-
 func (authority *Authority) permissiveLifecycle(
 	ctx context.Context,
 	action LifecycleAction,
@@ -1008,407 +817,6 @@ func (authority *Authority) safeLifecycle(
 	return errors.Join(attemptErr, outcomeErr, fallbackErr)
 }
 
-func (authority *Authority) beginApply(
-	ctx context.Context,
-) (context.Context, context.CancelFunc, Decision, uint64, error) {
-	authority.stateMu.Lock()
-	defer authority.stateMu.Unlock()
-	if authority.closed {
-		return nil, nil, Decision{}, 0, ErrAuthorityClosed
-	}
-	if !authority.bound || authority.source == nil {
-		return nil, nil, Decision{}, 0, ErrAuthorityUnbound
-	}
-	opCtx, cancel := authority.commandContext(ctx)
-	authority.activeID++
-	id := authority.activeID
-	decision := authority.guard.Evaluate()
-	authority.active = id
-	authority.activeLive = decision.Permit
-	authority.activeSending = false
-	authority.activeInput = cloneAuthorityDecision(decision)
-	authority.activeCancel = cancel
-	return opCtx, cancel, decision, id, nil
-}
-
-func (authority *Authority) endApply(id uint64) {
-	authority.stateMu.Lock()
-	if authority.active == id {
-		authority.active = 0
-		authority.activeLive = false
-		authority.activeSending = false
-		authority.activeInput = Decision{}
-		authority.activeCancel = nil
-	}
-	authority.stateMu.Unlock()
-}
-
-func (authority *Authority) markActiveFallback(id uint64) {
-	authority.stateMu.Lock()
-	if authority.active == id {
-		authority.activeLive = false
-		authority.activeInput = Decision{}
-	}
-	authority.stateMu.Unlock()
-}
-
-func (authority *Authority) cancelLiveApplyIfDecisionChanged() {
-	authority.stateMu.Lock()
-	defer authority.stateMu.Unlock()
-	if !authority.activeLive || authority.activeCancel == nil {
-		return
-	}
-	current := authority.guard.Evaluate()
-	if sameDecisionInput(authority.activeInput, current) {
-		return
-	}
-	if !authority.activeSending && ordinaryInputDecision(current) {
-		// Finish the bounded evidence callback, then reject the superseded intent
-		// at preflight. Canceling this callback would manufacture an evidence
-		// failure from an ordinary release or newer observation. Faults and stops
-		// still cancel immediately, and receiver lease expiry remains independent.
-		return
-	}
-	// Cancel only the requested-command phase. Apply switches to an independent
-	// safety context before its higher-sequence fallback, so an input fault or a
-	// newer observation can never cancel the safe command it caused.
-	authority.activeLive = false
-	authority.activeInput = Decision{}
-	authority.activeCancel()
-}
-
-func ordinaryInputDecision(decision Decision) bool {
-	return decision.Permit || (decision.State == StateArmed && onlyDeadManEngagement(decision.Reasons))
-}
-
-// checkBeforeSend preserves strict input causality. It marks the last preflight
-// under the same mutex used by input cancellation; after that point any failed
-// operation is conservatively treated as possibly transmitted.
-func (authority *Authority) checkBeforeSend(ctx context.Context, expected Decision, sending bool) (Decision, error) {
-	authority.stateMu.Lock()
-	defer authority.stateMu.Unlock()
-	current := authority.guard.Evaluate()
-	if err := ctx.Err(); err != nil {
-		return current, errors.Join(ErrAuthorityRevoked, err)
-	}
-	if !sameDecisionInput(expected, current) {
-		if authority.activeLive && !authority.activeSending && ordinaryInputDecision(current) {
-			return current, errors.Join(ErrAuthorityRevoked, ErrIntentSuperseded)
-		}
-		return current, ErrAuthorityRevoked
-	}
-	if sending {
-		authority.activeSending = true
-	}
-	return current, nil
-}
-
-func (authority *Authority) executeFallbackLocked(
-	ctx context.Context,
-	decision Decision,
-	causes []teleop.EventID,
-	reason string,
-) (ApplyResult, error) {
-	// Evidence and physical actuation deliberately receive independent budgets.
-	// A journal adapter that consumes (or ignores) its deadline must never spend
-	// the only lease window available for the higher-sequence safe command.
-	decisionCtx, cancelDecision := authority.safetyContext(ctx)
-	decisionID, decisionErr := authority.recordDecision(
-		decisionCtx,
-		decision,
-		causes,
-		reason,
-	)
-	cancelDecision()
-	executionCtx, cancelExecution := authority.safetyContext(ctx)
-	defer cancelExecution()
-	result, applyErr := authority.executeLocked(
-		executionCtx,
-		authority.safe,
-		authority.safe,
-		decision,
-		decisionID,
-		causes,
-		true,
-		reason,
-	)
-	return result, errors.Join(decisionErr, applyErr)
-}
-
-func (authority *Authority) executeLocked(
-	ctx context.Context,
-	requested EncodedCommand,
-	applied EncodedCommand,
-	decision Decision,
-	decisionID EvidenceID,
-	causes []teleop.EventID,
-	fallback bool,
-	reason string,
-) (ApplyResult, error) {
-	authority.commandSequence++
-	sequence := authority.commandSequence
-	result := ApplyResult{
-		Decision:           cloneAuthorityDecision(decision),
-		Requested:          requested.Clone(),
-		Applied:            applied.Clone(),
-		Fallback:           fallback,
-		CommandSequence:    sequence,
-		DecisionEvidenceID: decisionID,
-	}
-
-	intentCtx := ctx
-	var cancelIntent context.CancelFunc
-	if fallback {
-		intentCtx, cancelIntent = authority.safetyContext(ctx)
-	}
-	intentID, intentErr := authority.commit(intentCtx, EvidenceRecord{
-		Kind:            EvidenceIntent,
-		CommandSequence: sequence,
-		ParentID:        decisionID,
-		DecisionID:      decisionID,
-		Causes:          causes,
-		Requested:       commandPointer(requested),
-		Applied:         commandPointer(applied),
-		Detail:          reason,
-	})
-	if cancelIntent != nil {
-		cancelIntent()
-	}
-	result.IntentEvidenceID = intentID
-	abortUnsent := func(cause error) (ApplyResult, error) {
-		parent := intentID
-		if parent == "" {
-			parent = decisionID
-		}
-		abortCtx, cancelAbort := authority.safetyContext(ctx)
-		defer cancelAbort()
-		id, abortErr := authority.commit(abortCtx, EvidenceRecord{
-			Kind: EvidenceFailure, CommandSequence: sequence, ParentID: parent,
-			DecisionID: decisionID, Causes: causes, Requested: commandPointer(requested),
-			Detail: "intent not transmitted", Error: errorText(cause),
-		})
-		result.OutcomeEvidenceID = id
-		return result, errors.Join(cause, abortErr)
-	}
-	if intentErr != nil && !fallback {
-		return abortUnsent(intentErr)
-	}
-	if !fallback {
-		// Intent durability is a FIFO barrier behind every earlier canonical input
-		// event. Re-evaluate after that barrier, immediately before entering the
-		// actuator boundary, so a fault processed while evidence was committing
-		// cannot inherit the earlier permit decision.
-		current, err := authority.checkBeforeSend(ctx, decision, false)
-		if err != nil {
-			result.Decision = cloneAuthorityDecision(current)
-			return abortUnsent(err)
-		}
-	}
-
-	clockCtx := ctx
-	var cancelClock context.CancelFunc
-	if fallback {
-		clockCtx, cancelClock = authority.safetyContext(ctx)
-	}
-	issuedAt, clockErr := authority.currentTime(clockCtx)
-	if cancelClock != nil {
-		cancelClock()
-	}
-	if clockErr != nil {
-		if !fallback {
-			return abortUnsent(errors.Join(intentErr, clockErr))
-		}
-		// A clock callback is outside the trusted safety core. Its failure cannot
-		// prevent a best-effort Engineered Safe State with a bounded lease.
-		issuedAt = time.Now().UTC()
-		intentErr = errors.Join(intentErr, clockErr)
-	}
-	if fallback {
-		// The wall-clock callback is another external seam. Only after it returns
-		// (or times out and falls back to the system clock) do we start the budget
-		// that bounds physical Send and Await.
-		actuationCtx, cancelActuation := authority.safetyContext(ctx)
-		defer cancelActuation()
-		ctx = actuationCtx
-	}
-	expiresAt := issuedAt.Add(authority.ttl)
-	if deadline, ok := ctx.Deadline(); ok && deadline.Before(expiresAt) {
-		expiresAt = deadline.UTC()
-	}
-	envelope := ActuatorCommand{
-		ControllerSession: authority.session,
-		Sequence:          sequence,
-		Command:           applied.Clone(),
-		IssuedAt:          issuedAt,
-		ExpiresAt:         expiresAt,
-		TTL:               max(expiresAt.Sub(issuedAt), 0),
-		Fallback:          fallback,
-		Reason:            reason,
-		DecisionID:        decisionID,
-		IntentID:          intentID,
-	}
-	if envelope.TTL <= 0 {
-		err := fmt.Errorf("%w: command lease expired before send", ErrActuatorTimeout)
-		recordErr := authority.recordActuatorError(
-			ctx,
-			envelope,
-			intentID,
-			decisionID,
-			causes,
-			err,
-		)
-		return result, errors.Join(intentErr, err, recordErr)
-	}
-	if !fallback {
-		// The configured clock is also an external callback and may have consumed
-		// most of the command budget. Check once more at the last in-process point
-		// before Send. A revocation after this boundary is handled by cancellation,
-		// receiver sequence/expiry, and a newer fallback; software cannot make the
-		// transport call and an asynchronous stop physically atomic.
-		current, err := authority.checkBeforeSend(ctx, decision, true)
-		if err != nil {
-			result.Decision = cloneAuthorityDecision(current)
-			return abortUnsent(err)
-		}
-	}
-
-	sendCall := authority.liveSendCall
-	awaitCall := authority.liveAwaitCall
-	if fallback {
-		sendCall = authority.safeSendCall
-		awaitCall = authority.safeAwaitCall
-	}
-	// Once a send can start, the old acknowledged state is no longer a proven
-	// baseline. Only a validated positive receipt can re-establish it.
-	authority.previousApplied = nil
-	authority.previouslyAppliedAt = time.Time{}
-	authority.previousLiveExpiry = time.Time{}
-	receipt, sendErr := callActuatorSend(authority.actuator, sendCall, ctx, envelope)
-	if sendErr != nil || receipt == nil {
-		if sendErr == nil {
-			sendErr = fmt.Errorf("%w: actuator returned nil receipt", ErrActuatorUncertain)
-		}
-		classified := classifyActuatorError(ctx, sendErr)
-		recordErr := authority.recordActuatorError(
-			ctx,
-			envelope,
-			intentID,
-			decisionID,
-			causes,
-			sendErr,
-		)
-		return result, errors.Join(intentErr, classified, recordErr)
-	}
-
-	sentRecord := EvidenceRecord{
-		Kind:            EvidenceSent,
-		CommandSequence: sequence,
-		// A fallback waits for the receiver before committing this record so
-		// evidence latency cannot consume its lease. Preserve the actual issuance
-		// chronology instead of letting commit time look like transmission time.
-		RecordedAt: envelope.IssuedAt,
-		ParentID:   intentID,
-		DecisionID: decisionID,
-		Causes:     causes,
-		Requested:  commandPointer(requested),
-		Applied:    commandPointer(applied),
-		Actuator:   actuatorCommandPointer(envelope),
-	}
-
-	var (
-		ack     ActuatorAcknowledgment
-		ackErr  error
-		sentID  EvidenceID
-		sentErr error
-	)
-	await := func() {
-		ack, ackErr = callActuatorAwait(receipt, awaitCall, ctx)
-		if ackErr == nil {
-			validationTime, clockErr := authority.currentTime(ctx)
-			if clockErr != nil {
-				ackErr = clockErr
-			} else {
-				ackErr = validateAcknowledgment(
-					envelope,
-					ack,
-					validationTime,
-					authority.requireAppliedAcknowledgment,
-				)
-			}
-		}
-	}
-	if fallback {
-		// Once a safe command has crossed Send, wait for its receipt before an
-		// evidence callback can consume the remainder of its receiver lease.
-		await()
-	}
-	sentCtx := ctx
-	var cancelSent context.CancelFunc
-	if fallback {
-		sentCtx, cancelSent = authority.safetyContext(ctx)
-	}
-	sentID, sentErr = authority.commit(sentCtx, sentRecord)
-	if cancelSent != nil {
-		cancelSent()
-	}
-	if sentErr != nil && !fallback {
-		recordErr := authority.recordActuatorError(ctx, envelope, intentID, decisionID, causes, sentErr)
-		return result, errors.Join(intentErr, sentErr, recordErr)
-	}
-	if !fallback {
-		await()
-	}
-	if ackErr != nil {
-		classified := classifyActuatorError(ctx, ackErr)
-		recordErr := authority.recordActuatorError(
-			ctx,
-			envelope,
-			sentID,
-			decisionID,
-			causes,
-			ackErr,
-		)
-		return result, errors.Join(intentErr, sentErr, classified, recordErr)
-	}
-	result.Acknowledgment = &ack
-	if ack.Accepted && !ack.AppliedAt.IsZero() {
-		authority.previousApplied = commandPointer(applied)
-		authority.previouslyAppliedAt = ack.AppliedAt
-		if !fallback {
-			authority.previousLiveExpiry = envelope.ExpiresAt
-		}
-	}
-
-	kind := EvidenceAcknowledged
-	var outcomeErr error
-	if !ack.Accepted {
-		kind = EvidenceRejected
-		outcomeErr = fmt.Errorf("%w: %s", ErrActuatorRejected, ack.Detail)
-	}
-	outcomeCtx := ctx
-	var cancelOutcome context.CancelFunc
-	if fallback {
-		outcomeCtx, cancelOutcome = authority.safetyContext(ctx)
-	}
-	outcomeID, evidenceErr := authority.commit(outcomeCtx, EvidenceRecord{
-		Kind:            kind,
-		CommandSequence: sequence,
-		ParentID:        sentID,
-		DecisionID:      decisionID,
-		Causes:          causes,
-		Requested:       commandPointer(requested),
-		Applied:         commandPointer(applied),
-		Actuator:        actuatorCommandPointer(envelope),
-		Acknowledgment:  acknowledgmentPointer(ack),
-		Error:           errorText(outcomeErr),
-	})
-	if cancelOutcome != nil {
-		cancelOutcome()
-	}
-	result.OutcomeEvidenceID = outcomeID
-	return result, errors.Join(intentErr, sentErr, outcomeErr, evidenceErr)
-}
-
 func (authority *Authority) recordActuatorError(
 	ctx context.Context,
 	command ActuatorCommand,
@@ -1417,11 +825,19 @@ func (authority *Authority) recordActuatorError(
 	causes []teleop.EventID,
 	err error,
 ) error {
-	kind := EvidenceFailure
-	classified := classifyActuatorError(ctx, err)
-	if errors.Is(classified, ErrActuatorTimeout) {
-		kind = EvidenceTimeout
+	// Adapter-specific error methods are only used inside the bounded
+	// callback. Internal validation can still return wrapped timeout errors.
+	timedOut := ctx.Err() == context.DeadlineExceeded
+	if failure, ok := err.(*callbackFailure); ok {
+		timedOut = timedOut || failure.timedOut
+	} else {
+		timedOut = timedOut || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrActuatorTimeout)
 	}
+	kind, category := EvidenceFailure, ErrActuatorUncertain
+	if timedOut {
+		kind, category = EvidenceTimeout, ErrActuatorTimeout
+	}
+	classified := errors.Join(category, err)
 	safeCtx, cancelSafe := authority.safetyContext(ctx)
 	defer cancelSafe()
 	_, recordErr := authority.commit(safeCtx, EvidenceRecord{
@@ -1434,7 +850,7 @@ func (authority *Authority) recordActuatorError(
 		Actuator:        actuatorCommandPointer(command),
 		Error:           errorText(classified),
 	})
-	return recordErr
+	return errors.Join(classified, recordErr)
 }
 
 func (authority *Authority) recordDecision(
@@ -1452,10 +868,30 @@ func (authority *Authority) recordDecision(
 	})
 }
 
+// EvidenceError reports the first failure to journal an actuator transition.
+// A later successful fallback or close cannot repair an omitted transition.
+func (authority *Authority) EvidenceError() error {
+	authority.stateMu.Lock()
+	defer authority.stateMu.Unlock()
+	return authority.evidenceFault
+}
+
 func (authority *Authority) commit(
-	ctx context.Context,
-	record EvidenceRecord,
-) (EvidenceID, error) {
+	ctx context.Context, record EvidenceRecord,
+) (id EvidenceID, err error) {
+	if record.Actuator != nil {
+		defer func() {
+			if err == nil {
+				return
+			}
+			authority.stateMu.Lock()
+			defer authority.stateMu.Unlock()
+			if authority.evidenceFault == nil {
+				authority.evidenceFault = errors.Join(
+					fmt.Errorf("%w: missing %s evidence for command %d", ErrEvidence, record.Kind, record.CommandSequence), err)
+			}
+		}()
+	}
 	commitCtx, cancelCommit := context.WithTimeout(ctx, authority.ttl)
 	defer cancelCommit()
 	authority.recordSequence++
@@ -1468,7 +904,7 @@ func (authority *Authority) commit(
 		}
 		record.RecordedAt = recordedAt
 	}
-	id, err := callEvidenceCommit(
+	id, err = callEvidenceCommit(
 		authority.evidence,
 		authority.evidenceCall,
 		commitCtx,
@@ -1556,18 +992,24 @@ func encodeCommand(command Command) (encoded EncodedCommand, err error) {
 			err = errors.Join(
 				ErrInvalidAuthority,
 				teleop.ErrCallbackPanic,
-				fmt.Errorf("encode command %q payload panic: %v", command.Name, recovered),
+				fmt.Errorf("encode command %q payload panic", command.Name),
 			)
 		}
 	}()
 	if command.Name == "" {
 		return EncodedCommand{}, fmt.Errorf("%w: command name is empty", ErrInvalidAuthority)
 	}
+	if !utf8.ValidString(command.Name) {
+		return EncodedCommand{}, fmt.Errorf("%w: invalid UTF-8 in command name", ErrInvalidAuthority)
+	}
 	var payload json.RawMessage
 	if command.Payload != nil {
 		encoded, err := json.Marshal(command.Payload)
 		if err != nil {
-			return EncodedCommand{}, fmt.Errorf("encode command %q: %w", command.Name, err)
+			return EncodedCommand{}, &callbackFailure{detail: fmt.Sprintf("encode command %q payload failed", command.Name), cause: err}
+		}
+		if !utf8.Valid(encoded) {
+			return EncodedCommand{}, fmt.Errorf("%w: invalid UTF-8 in command payload", ErrInvalidAuthority)
 		}
 		payload = encoded
 	}
@@ -1632,14 +1074,6 @@ func decisionReason(decision Decision) string {
 	return string(encoded)
 }
 
-func classifyActuatorError(ctx context.Context, err error) error {
-	if errors.Is(err, context.DeadlineExceeded) ||
-		(ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
-		return errors.Join(ErrActuatorTimeout, err)
-	}
-	return errors.Join(ErrActuatorUncertain, err)
-}
-
 func validateAcknowledgment(
 	command ActuatorCommand,
 	ack ActuatorAcknowledgment,
@@ -1697,240 +1131,6 @@ func validContext(ctx context.Context) error {
 		return fmt.Errorf("%w: nil context", ErrInvalidAuthority)
 	}
 	return ctx.Err()
-}
-
-func (authority *Authority) currentTime(ctx context.Context) (time.Time, error) {
-	if ctx == nil {
-		return time.Time{}, fmt.Errorf("%w: nil clock context", ErrAuthorityClock)
-	}
-	if err := ctx.Err(); err != nil {
-		return time.Time{}, errors.Join(ErrAuthorityClock, err)
-	}
-	if err := acquireCallbackGateContext(ctx, authority.clockCall); err != nil {
-		return time.Time{}, errors.Join(ErrAuthorityClock, err)
-	}
-	type outcome struct {
-		now time.Time
-		err error
-	}
-	result := make(chan outcome, 1)
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.now = time.Time{}
-				value.err = errors.Join(
-					ErrAuthorityClock,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("clock callback panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(authority.clockCall)
-			result <- value
-		}()
-		value.now = authority.now().UTC()
-		if value.now.IsZero() {
-			value.err = fmt.Errorf("%w: clock returned zero time", ErrAuthorityClock)
-		}
-	}()
-	select {
-	case value := <-result:
-		return value.now, value.err
-	case <-ctx.Done():
-		return time.Time{}, errors.Join(ErrAuthorityClock, ctx.Err())
-	}
-}
-
-func callEvidenceCommit(
-	evidence Evidence,
-	gate chan struct{},
-	ctx context.Context,
-	record EvidenceRecord,
-) (EvidenceID, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if !acquireCallbackGate(gate) {
-		return "", fmt.Errorf(
-			"%w: prior evidence callback is still outstanding",
-			ErrEvidence,
-		)
-	}
-	type outcome struct {
-		id  EvidenceID
-		err error
-	}
-	result := make(chan outcome, 1)
-	// The buffered handoff lets Authority honor ctx even if a defective adapter
-	// ignores it. The gate bounds a stranded worker to one; later evidence calls
-	// fail immediately so a safety fallback can continue without another leak.
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.id = ""
-				value.err = errors.Join(
-					ErrEvidence,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("evidence adapter panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(gate)
-			result <- value
-		}()
-		value.id, value.err = evidence.Commit(ctx, record.Clone())
-	}()
-	select {
-	case value := <-result:
-		return value.id, value.err
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
-}
-
-func callActuatorSend(
-	actuator Actuator,
-	gate chan struct{},
-	ctx context.Context,
-	command ActuatorCommand,
-) (ActuatorReceipt, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !acquireCallbackGate(gate) {
-		return nil, fmt.Errorf(
-			"%w: prior actuator send is still outstanding",
-			ErrActuatorUncertain,
-		)
-	}
-	type outcome struct {
-		receipt ActuatorReceipt
-		err     error
-	}
-	result := make(chan outcome, 1)
-	// Requested and fallback sends use separate one-worker gates: one uncertain
-	// live send cannot suppress its newer safe fallback, while repeated failures
-	// cannot grow an unbounded set of abandoned workers.
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.receipt = nil
-				value.err = errors.Join(
-					ErrActuatorUncertain,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("actuator send panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(gate)
-			result <- value
-		}()
-		value.receipt, value.err = actuator.Send(ctx, command.Clone())
-	}()
-	select {
-	case value := <-result:
-		return value.receipt, value.err
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func callActuatorAwait(
-	receipt ActuatorReceipt,
-	gate chan struct{},
-	ctx context.Context,
-) (ActuatorAcknowledgment, error) {
-	if err := ctx.Err(); err != nil {
-		return ActuatorAcknowledgment{}, err
-	}
-	if !acquireCallbackGate(gate) {
-		return ActuatorAcknowledgment{}, fmt.Errorf(
-			"%w: prior actuator receipt wait is still outstanding",
-			ErrActuatorUncertain,
-		)
-	}
-	type outcome struct {
-		ack ActuatorAcknowledgment
-		err error
-	}
-	result := make(chan outcome, 1)
-	go func() {
-		value := outcome{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				value.ack = ActuatorAcknowledgment{}
-				value.err = errors.Join(
-					ErrActuatorUncertain,
-					teleop.ErrCallbackPanic,
-					fmt.Errorf("actuator receipt panic: %v", recovered),
-				)
-			}
-			releaseCallbackGate(gate)
-			result <- value
-		}()
-		value.ack, value.err = receipt.Await(ctx)
-	}()
-	select {
-	case value := <-result:
-		return value.ack, value.err
-	case <-ctx.Done():
-		return ActuatorAcknowledgment{}, ctx.Err()
-	}
-}
-
-func newCallbackGate() chan struct{} {
-	gate := make(chan struct{}, 1)
-	gate <- struct{}{}
-	return gate
-}
-
-func acquireCallbackGate(gate chan struct{}) bool {
-	select {
-	case <-gate:
-		return true
-	default:
-		return false
-	}
-}
-
-func acquireCallbackGateContext(ctx context.Context, gate chan struct{}) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-gate:
-		return nil
-	}
-}
-
-func releaseCallbackGate(gate chan struct{}) { gate <- struct{}{} }
-
-func errorText(err error) string {
-	if err == nil {
-		return ""
-	}
-	return safeErrorText(err)
-}
-
-func boundedFailureDetail(prefix string, err error) string {
-	const maximumRunes = 1024
-	detail := prefix
-	if err != nil {
-		detail += ": " + safeErrorText(err)
-	}
-	runes := []rune(detail)
-	if len(runes) <= maximumRunes {
-		return detail
-	}
-	return string(runes[:maximumRunes-1]) + "…"
-}
-
-func safeErrorText(err error) (result string) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			result = fmt.Sprintf("error text panic: %v", recovered)
-		}
-	}()
-	return err.Error()
 }
 
 // authorityProcessor forwards the complete processor interface without

@@ -83,25 +83,11 @@ func (p *Provider) Inspect(ctx context.Context) ([]Device, error) {
 	})
 	return result, err
 }
-func (p *Provider) resolve(d Device) (Mapping, error) {
-	var matches []Mapping
-	for _, m := range p.mappings {
-		if m.matches(d) && m.Profile == p.profile.ID {
-			matches = append(matches, m)
-		}
-	}
-	if len(matches) == 0 {
-		return Mapping{}, fmt.Errorf("%w: %s (%04x:%04x); configure the %s profile", ErrMappingRequired, d.Descriptor.Name, d.Descriptor.VendorID, d.Descriptor.ProductID, p.profile.ID)
-	}
-	if len(matches) > 1 {
-		return Mapping{}, fmt.Errorf("%w: ambiguous mappings for %s", teleop.ErrInvalidState, d.Descriptor.Name)
-	}
-	if err := matches[0].validate(d, p.profile); err != nil {
-		return Mapping{}, err
-	}
-	return matches[0], nil
-}
-func (p *Provider) descriptor(d Device, mapped bool) teleop.Descriptor {
+
+// Resolve identity, profile and capabilities together so the descriptor
+// describes exactly the mapping that will process samples.
+func (p *Provider) resolve(d Device) (teleop.Descriptor, preparedMapping, error) {
+	identity := NewMapping(d, p.profile).Match
 	descriptor := d.Descriptor.Clone()
 	descriptor.Type = ControllerType
 	descriptor.Capability.Controls = nil
@@ -110,27 +96,43 @@ func (p *Provider) descriptor(d Device, mapped bool) teleop.Descriptor {
 		descriptor.Properties = map[string]string{}
 	}
 	descriptor.Properties["profile"] = p.profile.ID
-	descriptor.Properties["input_layout"] = d.Fingerprint()
+	descriptor.Properties["input_layout"] = identity.Fingerprint
 	descriptor.Properties["mapping_status"] = "required"
-	if mapped {
-		descriptor.Capability.Controls = slices.Clone(p.profile.Controls)
-		descriptor.Properties["mapping_status"] = "ready"
-		if mapping, err := p.resolve(d); err == nil {
-			encoded, _ := json.Marshal(mapping)
-			descriptor.Properties["mapping_sha256"] = fmt.Sprintf("%x", sha256.Sum256(encoded))
+	delete(descriptor.Properties, "mapping_sha256")
+	var match *Mapping
+	for i := range p.mappings {
+		m := &p.mappings[i]
+		if m.Match != identity || m.Profile != p.profile.ID {
+			continue
 		}
+		if match != nil {
+			return descriptor, preparedMapping{}, fmt.Errorf("%w: ambiguous mappings for %s", teleop.ErrInvalidState, descriptor.Name)
+		}
+		match = m
 	}
-	return descriptor
+	if match == nil {
+		return descriptor, preparedMapping{}, fmt.Errorf("%w: %s (%04x:%04x), configure the %s profile", ErrMappingRequired, descriptor.Name, descriptor.VendorID, descriptor.ProductID, p.profile.ID)
+	}
+	mapping, err := match.prepare(d, p.profile, identity)
+	if err != nil {
+		return descriptor, preparedMapping{}, err
+	}
+	descriptor.Capability.Controls = slices.Clone(p.profile.Controls)
+	descriptor.Properties["mapping_status"] = "ready"
+	encoded, _ := json.Marshal(match)
+	descriptor.Properties["mapping_sha256"] = fmt.Sprintf("%x", sha256.Sum256(encoded))
+	return descriptor, mapping, nil
 }
+
 func (p *Provider) Discover(ctx context.Context) ([]teleop.Descriptor, error) {
 	devices, err := p.Inspect(ctx)
 	var descriptors []teleop.Descriptor
 	for _, device := range devices {
-		_, mappingErr := p.resolve(device)
+		descriptor, _, mappingErr := p.resolve(device)
 		if mappingErr != nil && !errors.Is(mappingErr, ErrMappingRequired) {
 			err = errors.Join(err, mappingErr)
 		}
-		descriptors = append(descriptors, p.descriptor(device, mappingErr == nil))
+		descriptors = append(descriptors, descriptor)
 	}
 	return descriptors, err
 }
@@ -159,12 +161,12 @@ func (p *Provider) Open(ctx context.Context, id teleop.DeviceID, options ...tele
 		return nil, err
 	}
 	device := raw.Device()
-	mapping, err := p.resolve(device)
+	descriptor, mapping, err := p.resolve(device)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
-	source := &mappedSource{raw: raw, device: device, mapping: mapping, descriptor: p.descriptor(device, true)}
+	source := &mappedSource{raw: raw, mapping: mapping, descriptor: descriptor}
 	opts := append([]teleop.OpenOption{teleop.WithContext(ctx)}, options...)
 	return teleop.NewController(source, opts...)
 }
@@ -195,31 +197,35 @@ func (p *Provider) Watch(ctx context.Context) <-chan teleop.DeviceEvent {
 				if !send(teleop.DeviceEvent{Kind: teleop.DeviceError, Error: err.Error(), ObservedAt: now}) {
 					return
 				}
-			} else {
-				current := map[teleop.DeviceID]teleop.Descriptor{}
-				for _, d := range devices {
-					current[d.ID] = d.Clone()
-					old, ok := known[d.ID]
-					if ok && reflect.DeepEqual(old, d) {
-						continue
-					}
-					kind := teleop.DeviceAdded
-					if ok {
-						kind = teleop.DeviceUpdated
-					}
-					if !send(teleop.DeviceEvent{Kind: kind, Descriptor: d.Clone(), ObservedAt: now}) {
+			}
+			current := make(map[teleop.DeviceID]teleop.Descriptor, len(devices))
+			// A partial poll proves additions and updates. Only a complete
+			// poll proves a previously known device was removed.
+			if err != nil {
+				maps.Copy(current, known)
+			}
+			for _, d := range devices {
+				current[d.ID] = d.Clone()
+				old, ok := known[d.ID]
+				if ok && reflect.DeepEqual(old, d) {
+					continue
+				}
+				kind := teleop.DeviceAdded
+				if ok {
+					kind = teleop.DeviceUpdated
+				}
+				if !send(teleop.DeviceEvent{Kind: kind, Descriptor: d.Clone(), ObservedAt: now}) {
+					return
+				}
+			}
+			for id, d := range known {
+				if _, ok := current[id]; !ok {
+					if !send(teleop.DeviceEvent{Kind: teleop.DeviceRemoved, Descriptor: d.Clone(), ObservedAt: now}) {
 						return
 					}
 				}
-				for id, d := range known {
-					if _, ok := current[id]; !ok {
-						if !send(teleop.DeviceEvent{Kind: teleop.DeviceRemoved, Descriptor: d.Clone(), ObservedAt: now}) {
-							return
-						}
-					}
-				}
-				known = current
 			}
+			known = current
 			select {
 			case <-ctx.Done():
 				return
@@ -232,8 +238,7 @@ func (p *Provider) Watch(ctx context.Context) <-chan teleop.DeviceEvent {
 
 type mappedSource struct {
 	raw        RawSource
-	device     Device
-	mapping    Mapping
+	mapping    preparedMapping
 	descriptor teleop.Descriptor
 	previous   RawState
 	healthMu   sync.RWMutex
@@ -261,12 +266,14 @@ func (s *mappedSource) Read(ctx context.Context) (teleop.Observation, error) {
 		if err != nil {
 			return teleop.Observation{}, err
 		}
-		state, err := s.mapping.apply(s.device, raw)
-		if err != nil {
-			return teleop.Observation{}, err
-		}
+		// Only identical copies of an already validated sample can skip
+		// conversion. Attachment evidence above still advances every poll.
 		if s.previous != nil && maps.Equal(s.previous, raw) {
 			continue
+		}
+		state, err := s.mapping.apply(raw)
+		if err != nil {
+			return teleop.Observation{}, err
 		}
 		s.previous = maps.Clone(raw)
 		return teleop.Observation{State: state, ObservedAt: now, Native: teleop.NativeInput{Format: s.descriptor.Backend + "-sample", Fields: maps.Clone(raw)}}, nil
