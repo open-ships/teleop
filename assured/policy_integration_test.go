@@ -15,6 +15,7 @@ import (
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/assured"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/policy"
 	"github.com/open-ships/teleop/safety"
 	"github.com/open-ships/teleop/simulation"
@@ -63,7 +64,7 @@ func TestAssuredLivePolicyEvidenceAndIndependentReceiver(t *testing.T) {
 			})
 			store, anchor := &syncStore{}, &witnessAnchor{}
 			config, public := validConfig(t, store, anchor, adapter)
-			config.Safety, config.Maritime = config.Maritime, safety.MaritimeConfig{}
+			config.Safety, config.Maritime = config.Maritime, safety.StrictConfig{}
 			config.Authority.Policy = p
 			entered, release := make(chan struct{}), make(chan struct{})
 			var blocked atomic.Bool
@@ -104,7 +105,7 @@ func TestAssuredLivePolicyEvidenceAndIndependentReceiver(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer sub.Close()
+			defer testutil.Close(t, sub)
 			state := teleop.State{}
 			state.SetButton(teleop.ButtonBumperRight, true)
 			if err := source.Push(t.Context(), state); err != nil {

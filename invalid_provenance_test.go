@@ -10,6 +10,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/gesture"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -31,12 +32,12 @@ func TestInvalidObservationPropagatesSyntheticProvenance(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer controller.Close()
+				defer testutil.Close(t, controller)
 				sub, err := controller.Subscribe(teleop.SubscriptionOptions{Buffer: 128})
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer sub.Close()
+				defer testutil.Close(t, sub)
 				held := teleop.State{LeftStick: teleop.Stick{X: 0.8}, RightStick: teleop.Stick{Y: 0.8}, LeftTrigger: 0.8, RightTrigger: 0.8}
 				held.SetButton(teleop.ButtonFaceSouth, true)
 				if err := source.Push(t.Context(), held); err != nil {

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 )
 
 // Force the path and permission transitions without relying on a particular
@@ -67,7 +68,7 @@ func TestLinuxOpenRetainsInspectedHandle(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer file.Close()
+				defer testutil.Close(t, file)
 				wantRumble := tc.rumble && !tc.denied
 				wantCalls := 1
 				if wantRumble {

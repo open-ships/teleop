@@ -168,7 +168,9 @@ func TestUnboundGuardDeniesOutput(t *testing.T) {
 func TestUnarmedGuardDeniesOutput(t *testing.T) {
 	source := newFakeSource()
 	guard := New(WithDeadMan(deadMan))
-	guard.Bind(source)
+	if err := guard.Bind(source); err != nil {
+		t.Fatal(err)
+	}
 	source.observe(heldState())
 
 	decision := guard.Evaluate()
@@ -564,7 +566,9 @@ func TestLoopWatchdogDetectsStalledControlLoop(t *testing.T) {
 		WithCommandTimeout(time.Second),
 		WithLoopWatchdog(50*time.Millisecond),
 	)
-	guard.Bind(source)
+	if err := guard.Bind(source); err != nil {
+		t.Fatal(err)
+	}
 	source.observe(teleop.State{})
 	guard.Heartbeat()
 	if err := guard.Arm(); err != nil {

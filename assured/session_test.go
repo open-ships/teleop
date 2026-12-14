@@ -18,6 +18,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/assured"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 	"github.com/open-ships/teleop/testkit"
 )
@@ -290,7 +291,7 @@ func validConfig(
 	if err != nil {
 		t.Fatal(err)
 	}
-	maritime := safety.DefaultMaritimeConfig(teleop.ButtonBumperRight)
+	maritime := safety.DefaultStrictConfig(teleop.ButtonBumperRight)
 	maritime.CommandTimeout = 500 * time.Millisecond
 	maritime.TransportTimeout = 500 * time.Millisecond
 	maritime.LoopWatchdog = 500 * time.Millisecond
@@ -312,7 +313,7 @@ func validConfig(
 			Policy: safety.CommandPolicyFunc(func(ctx context.Context, request safety.PolicyRequest) (safety.PolicyDecision, error) {
 				return safety.PolicyDecision{Permit: true, PolicyID: "test-only", Subject: "test", Authorization: "test", ExpiresAt: time.Now().Add(time.Hour)}, nil
 			}),
-			EngineeredSafeState: safety.VesselCommand{
+			EngineeredSafeState: safety.Command{
 				Name: "vessel.safe",
 				Payload: map[string]any{
 					"propulsion": 0,
@@ -365,7 +366,7 @@ func testAssuredManifestProfile(t *testing.T, spelling string) {
 	config, public := validConfig(t, store, anchor, actuator)
 	expected := config.Maritime
 	if spelling == "Safety" {
-		config.Safety, config.Maritime = expected, safety.MaritimeConfig{}
+		config.Safety, config.Maritime = expected, safety.StrictConfig{}
 	}
 	stateful := &statefulSafePayload{}
 	config.Authority.EngineeredSafeState.Payload = stateful
@@ -498,7 +499,7 @@ func TestAssuredSessionPersistsCausalAuthorityChainAndWitnessesFooter(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer subscription.Close()
+	defer testutil.Close(t, subscription)
 	livenessCtx, cancelLiveness := context.WithTimeout(t.Context(), time.Second)
 	defer cancelLiveness()
 	for {
@@ -512,7 +513,7 @@ func TestAssuredSessionPersistsCausalAuthorityChainAndWitnessesFooter(t *testing
 		}
 	}
 	result, err := session.Apply(t.Context(), safety.ApplyRequest{
-		Intent: safety.VesselCommand{
+		Intent: safety.Command{
 			Name:    "propulsion.request",
 			Payload: map[string]any{"throttle": 0.25},
 		},
@@ -733,16 +734,16 @@ func testAssuredRejectsSources(t *testing.T, spelling string) {
 		store := &syncStore{}
 		config, _ := validConfig(t, store, &witnessAnchor{}, &acceptingActuator{})
 		if spelling == "Safety" {
-			config.Safety, config.Maritime = config.Maritime, safety.MaritimeConfig{}
+			config.Safety, config.Maritime = config.Maritime, safety.StrictConfig{}
 		}
 		source := exactSource(false)
-		defer source.Close()
+		defer testutil.Close(t, source)
 		descriptor := source.Descriptor()
 		sampled := testkit.NewFakeSource(teleop.Descriptor{
 			ID:         descriptor.ID,
 			Capability: teleop.Capabilities{AuditGrade: teleop.AuditSampledState},
 		}, 1)
-		defer sampled.Close()
+		defer testutil.Close(t, sampled)
 		sampled.SetTransportHealth(teleop.TransportHealth{SilenceVerifiable: true})
 		_, err := assured.OpenSource(t.Context(), sampled, config)
 		if !errors.Is(err, assured.ErrAuditGrade) {
@@ -756,7 +757,7 @@ func testAssuredRejectsSources(t *testing.T, spelling string) {
 		config.Maritime.TransportTimeout = 75 * time.Millisecond
 		config.Authority.CommandTTL = 50 * time.Millisecond
 		if spelling == "Safety" {
-			config.Safety, config.Maritime = config.Maritime, safety.MaritimeConfig{}
+			config.Safety, config.Maritime = config.Maritime, safety.StrictConfig{}
 		}
 		source := exactSource(false)
 		source.SetTransportHealth(teleop.TransportHealth{})

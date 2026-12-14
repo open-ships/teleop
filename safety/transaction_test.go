@@ -277,7 +277,8 @@ func TestFallbackDoesNotFormatExternalFailures(t *testing.T) {
 					if !errors.Is(err, cause) || err.Error() == "" {
 						t.Error("Apply must retain the cause and provide stable diagnostics")
 					}
-					if !res.FallbackAcknowledged && !(res.Fallback && res.Acknowledgment != nil && res.Acknowledgment.Accepted) {
+					acknowledged := res.Fallback && res.Acknowledgment != nil && res.Acknowledgment.Accepted
+					if !res.FallbackAcknowledged && !acknowledged {
 						t.Error("fallback was not acknowledged")
 					}
 				}()

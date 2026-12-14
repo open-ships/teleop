@@ -10,6 +10,7 @@ import (
 
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -47,7 +48,7 @@ func TestReplayBackpressurePreservesLongHistoryAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer testutil.Close(t, sub)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	select {
@@ -132,7 +133,7 @@ func TestReplayBackpressureWaitIsCanceledByCloseAndContext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer controller.Close()
+			defer testutil.Close(t, controller)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			select {

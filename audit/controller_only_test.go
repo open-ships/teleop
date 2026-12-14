@@ -10,6 +10,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -40,7 +41,7 @@ func TestSampledControllerActionsAndAuditWithoutActuation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer testutil.Close(t, sub)
 	if controller.Capabilities().AuditGrade != teleop.AuditSampledState {
 		t.Fatal("controller changed the sampled source's audit grade")
 	}

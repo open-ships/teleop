@@ -14,6 +14,7 @@ import (
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/assured"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 )
 
@@ -69,7 +70,7 @@ func BenchmarkAssuredApply(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer s.Close()
+			defer testutil.Close(b, s)
 			if err := s.Arm(ctx, "test"); err != nil {
 				b.Fatal(err)
 			}

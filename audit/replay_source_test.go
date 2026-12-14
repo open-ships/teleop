@@ -12,6 +12,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -30,13 +31,13 @@ func TestSourceReplayDoesNotInventAPhysicalRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	defer c.Close()
+	defer testutil.Close(t, r)
+	defer testutil.Close(t, c)
 	sub, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer testutil.Close(t, sub)
 	state := teleop.State{}
 	state.SetButton(teleop.ButtonFaceSouth, true)
 	if err := src.Push(ctx, state); err != nil {
@@ -86,12 +87,16 @@ func TestSourceReplayDoesNotInventAPhysicalRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer replay.Close()
+	defer func() {
+		if err := replay.Close(); !errors.Is(err, teleop.ErrDisconnected) {
+			t.Errorf("replay ended with %v, want source disconnect", err)
+		}
+	}()
 	played, err := replay.Subscribe(teleop.SubscriptionOptions{Buffer: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer played.Close()
+	defer testutil.Close(t, played)
 	var replayed int
 	for {
 		event, err := played.Next(ctx)

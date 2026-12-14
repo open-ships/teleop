@@ -11,6 +11,7 @@ import (
 
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/audit"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -116,7 +117,7 @@ func TestInitialReplayReportsSubscriptionLoss(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close()
+			defer testutil.Close(t, c)
 			watch, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 32})
 			if err != nil {
 				t.Fatal(err)
@@ -176,7 +177,7 @@ func TestPanickingEventKindDoesNotBlockShutdown(t *testing.T) {
 		}
 		if withRecorder {
 			r := audit.NewRecorder(io.Discard)
-			defer r.Close()
+			defer testutil.Close(t, r)
 			options = append(options, teleop.WithAuditSink(r))
 		}
 		c, err := teleop.NewController(testkit.NewFakeSource(teleop.Descriptor{}, 1), options...)
@@ -204,7 +205,7 @@ func TestCancellationDuringCommandEncodingPreventsAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer testutil.Close(t, c)
 	syncCtx, cancelSync := context.WithCancel(t.Context())
 	defer cancelSync()
 	if _, err := c.RecordCommandSync(syncCtx, teleop.Command{Name: "already-canceled", Payload: cancelDuringMarshal{cancelSync}}); !errors.Is(err, context.Canceled) || errors.Is(err, teleop.ErrCommandPublicationUncertain) {

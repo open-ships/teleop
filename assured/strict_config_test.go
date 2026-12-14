@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/open-ships/teleop/assured"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 )
 
@@ -39,10 +40,10 @@ func TestGenericAssuredConfigRejectsAmbiguityAndMissingGuarantees(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			store, anchor, actuator := &syncStore{}, &witnessAnchor{}, &acceptingActuator{}
 			config, _ := validConfig(t, store, anchor, actuator)
-			config.Safety, config.Maritime = config.Maritime, safety.MaritimeConfig{}
+			config.Safety, config.Maritime = config.Maritime, safety.StrictConfig{}
 			mutate(&config)
 			source := exactSource(false)
-			defer source.Close()
+			defer testutil.Close(t, source)
 			session, err := assured.OpenSource(t.Context(), source, config)
 			if session != nil {
 				_ = session.Close()

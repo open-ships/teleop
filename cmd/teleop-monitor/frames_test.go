@@ -5,13 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/open-ships/teleop"
-	"github.com/open-ships/teleop/testkit"
 	"io"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
+	"github.com/open-ships/teleop/testkit"
 )
 
 type startupProvider struct{ source *testkit.FakeSource }
@@ -41,7 +43,7 @@ func TestMonitorJSONIncludesButtonHeldAtOpen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer sub.Close()
+		defer testutil.Close(t, sub)
 		synctest.Wait()
 		if err := c.Close(); err != nil {
 			t.Fatal(err)

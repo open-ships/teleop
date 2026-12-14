@@ -111,7 +111,9 @@ func TestGuardedSessionIsFullyRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	guard.Bind(controller)
+	if err := guard.Bind(controller); err != nil {
+		t.Fatal(err)
+	}
 
 	// Establish an observed released baseline, arm while every control is
 	// neutral, and only then accept a fresh dead-man press.
@@ -289,7 +291,9 @@ func TestGuardTripsWithoutApplicationInvolvement(t *testing.T) {
 			t.Errorf("close controller: %v", err)
 		}
 	})
-	guard.Bind(controller)
+	if err := guard.Bind(controller); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := source.Push(t.Context(), teleop.State{}); err != nil {
 		t.Fatal(err)

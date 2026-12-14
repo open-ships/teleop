@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -26,8 +27,8 @@ func TestRejectRawInvalidUTF8BeforeCommandAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	defer c.Close()
+	defer testutil.Close(t, r)
+	defer testutil.Close(t, c)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	_, cmdErr := c.RecordCommandSync(ctx, teleop.Command{Name: "example", Payload: json.RawMessage{'"', 0xff, '"'}})
@@ -85,9 +86,11 @@ func (e customKindEvent) Kind() teleop.EventKind { return e.KindName }
 func TestRecorderRejectsInvalidKind(t *testing.T) {
 	var data bytes.Buffer
 	r := NewRecorder(&data)
-	defer r.Close()
 	if err := r.Record(t.Context(), customKindEvent{testButtonEvent(1), teleop.EventKind(string([]byte{255}))}); !errors.Is(err, ErrInvalidEvent) {
 		t.Fatalf("bad event kind error = %v", err)
+	}
+	if err := r.Close(); !errors.Is(err, ErrInvalidEvent) {
+		t.Fatalf("Close lost the admission failure: %v", err)
 	}
 }
 
@@ -107,7 +110,9 @@ func FuzzSignedPayloadRoundTrip(f *testing.F) {
 		}
 		var data bytes.Buffer
 		r := NewRecorder(&data, WithSigner(private), WithCheckpoints(0, 0))
-		defer r.Close()
+		// Rejected fuzz inputs may already have failed the recorder.
+		// Successful admissions check Close explicitly below.
+		defer func() { _ = r.Close() }()
 		event := teleop.CommandEvent{Meta: testButtonEvent(1).Meta, Command: "command", Payload: json.RawMessage(raw)}
 		if err := r.Record(t.Context(), event); err != nil {
 			return

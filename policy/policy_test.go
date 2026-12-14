@@ -1,7 +1,6 @@
 package policy_test
 
 import (
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
@@ -128,7 +127,7 @@ func TestPolicyDeniesUnprovenCommands(t *testing.T) {
 			if mutation == "signature" {
 				signed.Signature[0] ^= 1
 			}
-			var ctx context.Context = t.Context()
+			ctx := t.Context()
 			if mutation != "missing grant" {
 				ctx = policy.WithGrant(ctx, signed)
 			}

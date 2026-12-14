@@ -9,6 +9,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/gesture"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -48,7 +49,7 @@ func TestDisconnectCancelsPendingGestures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close()
+			defer testutil.Close(t, c)
 			sub, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 32})
 			if err != nil {
 				t.Fatal(err)
@@ -120,7 +121,7 @@ func TestHoldTimerCannotOvertakeQueuedRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer testutil.Close(t, c)
 	sub, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 32})
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +169,7 @@ func TestInvalidInputCancelsPendingHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer testutil.Close(t, c)
 	sub, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 32})
 	if err != nil {
 		t.Fatal(err)
@@ -217,7 +218,7 @@ func TestStaleNeutralizationEndsRealHoldOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	defer testutil.Close(t, c)
 	sub, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 32})
 	if err != nil {
 		t.Fatal(err)

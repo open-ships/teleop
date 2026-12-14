@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 )
 
 func TestLineFramingAtReaderAndRecordLimits(t *testing.T) {
@@ -118,7 +119,7 @@ func BenchmarkVerify1000SignedEvents(b *testing.B) {
 
 func BenchmarkRecordButton(b *testing.B) {
 	r := NewRecorder(io.Discard, WithCheckpoints(0, 0))
-	defer r.Close()
+	defer testutil.Close(b, r)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 1; i <= b.N; i++ {

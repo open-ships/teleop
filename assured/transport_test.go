@@ -8,6 +8,7 @@ import (
 
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/assured"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 )
 
@@ -54,7 +55,7 @@ func TestChangingInputCannotExtendIndependentCheck(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer s.Close()
+		defer testutil.Close(t, s)
 		if err := s.Arm(t.Context(), "test"); err != nil {
 			t.Fatal(err)
 		}

@@ -4,11 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/testkit"
 )
+
+func closeExample(c io.Closer) {
+	if err := c.Close(); err != nil {
+		panic(err)
+	}
+}
 
 func ExampleWithDeferredStart() {
 	ctx := context.Background()
@@ -27,14 +34,14 @@ func ExampleWithDeferredStart() {
 	if err != nil {
 		panic(err)
 	}
-	defer controller.Close()
+	defer closeExample(controller)
 
 	// Subscribing starts ingestion after the reader is attached.
 	sub, err := controller.Subscribe(teleop.SubscriptionOptions{Delivery: teleop.DeliveryLossless})
 	if err != nil {
 		panic(err)
 	}
-	defer sub.Close()
+	defer closeExample(sub)
 	for {
 		event, err := sub.Next(ctx)
 		if err != nil {
@@ -66,12 +73,12 @@ func ExampleController_Subscribe_late() {
 	if err != nil {
 		panic(err)
 	}
-	defer controller.Close()
+	defer closeExample(controller)
 	first, err := controller.Subscribe(teleop.SubscriptionOptions{})
 	if err != nil {
 		panic(err)
 	}
-	defer first.Close()
+	defer closeExample(first)
 	for {
 		event, err := first.Next(ctx)
 		if err != nil {
@@ -88,7 +95,7 @@ func ExampleController_Subscribe_late() {
 	if err != nil {
 		panic(err)
 	}
-	defer late.Close()
+	defer closeExample(late)
 	event, err := late.Next(ctx)
 	if err != nil {
 		panic(err)

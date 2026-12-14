@@ -7,6 +7,7 @@ import (
 	"github.com/open-ships/teleop"
 	"github.com/open-ships/teleop/action"
 	"github.com/open-ships/teleop/gesture"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/testkit"
 )
 
@@ -22,14 +23,15 @@ func BenchmarkControllerPipeline(b *testing.B) {
 		b.Run(variant, func(b *testing.B) {
 			opts := []teleop.OpenOption{teleop.WithDeferredStart()}
 			count := 2
-			if variant == "gesture-and-action" {
+			switch variant {
+			case "gesture-and-action":
 				binds := []action.Binding{action.OnTrigger("left-trigger", teleop.LeftTrigger)}
 				for _, ctrl := range teleop.StandardButtonIDs() {
 					binds = append(binds, action.OnButton("press", ctrl, teleop.PhasePressed))
 				}
 				opts = append(opts, teleop.WithProcessor(gesture.New(gesture.Config{})), teleop.WithProcessor(action.New(binds...)))
 				count = 3
-			} else if variant == "synchronous-canonical" {
+			case "synchronous-canonical":
 				opts = append(opts, teleop.WithAuditSink(discardCanonicalSink{}), teleop.WithSynchronousAudit())
 			}
 			src := testkit.NewFakeSource(teleop.Descriptor{}, 4)
@@ -37,12 +39,12 @@ func BenchmarkControllerPipeline(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer c.Close()
+			defer testutil.Close(b, c)
 			sub, err := c.Subscribe(teleop.SubscriptionOptions{Buffer: 64})
 			if err != nil {
 				b.Fatal(err)
 			}
-			defer sub.Close()
+			defer testutil.Close(b, sub)
 			ctx := b.Context()
 			for range 2 {
 				if _, err := sub.Next(ctx); err != nil {

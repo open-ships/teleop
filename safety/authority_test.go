@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/safety"
 	"github.com/open-ships/teleop/testkit"
 )
@@ -486,7 +487,7 @@ func TestAuthorityAutomaticObservationCauseIsPublishedAndAccepted(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer controller.Close()
+	defer testutil.Close(t, controller)
 	if err := authority.Bind(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}

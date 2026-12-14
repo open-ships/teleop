@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/open-ships/teleop"
+	"github.com/open-ships/teleop/internal/testutil"
 	"github.com/open-ships/teleop/profiles"
 )
 
@@ -96,12 +97,16 @@ func TestRegistryGenericControllerEventsAndDisconnectRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer controller.Close()
+	defer func() {
+		if err := controller.Close(); !errors.Is(err, teleop.ErrDisconnected) {
+			t.Errorf("close after unplug: %v", err)
+		}
+	}()
 	sub, err := controller.Subscribe(teleop.SubscriptionOptions{Delivery: teleop.DeliveryLossless, Buffer: 64})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sub.Close()
+	defer testutil.Close(t, sub)
 	raw["b1"] = 1
 	raw["x"] = 255
 	raw["y"] = 0
