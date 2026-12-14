@@ -71,9 +71,6 @@ func (runner *sinkRunner) record(record sinkRecord) error {
 		runner.controller.options.callbackTimeout,
 	)
 	defer cancel()
-	failure := func(err error) error {
-		return fmt.Errorf("sink %d failed to record event %s: %w", runner.index, record.id, err)
-	}
 	result := make(chan error, 1)
 	go func() {
 		var err error
@@ -83,7 +80,7 @@ func (runner *sinkRunner) record(record sinkRecord) error {
 			}
 			// Even a failing sink's Error method runs under the callback deadline.
 			if err != nil {
-				err = failure(err)
+				err = runner.failure(record.id, err)
 			}
 			result <- err
 		}()
@@ -98,10 +95,14 @@ func (runner *sinkRunner) record(record sinkRecord) error {
 		return err
 	case <-ctx.Done():
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return failure(ErrCallbackTimeout)
+			return runner.failure(record.id, ErrCallbackTimeout)
 		}
-		return failure(ErrClosed)
+		return runner.failure(record.id, ErrClosed)
 	}
+}
+
+func (runner *sinkRunner) failure(id EventID, err error) error {
+	return fmt.Errorf("sink %d failed to record event %s: %w", runner.index, id, err)
 }
 
 func (runner *sinkRunner) enqueue(record sinkRecord) error {

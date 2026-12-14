@@ -242,7 +242,7 @@ func (m *Mapper) mapInput(
 	}
 	kind := input.Kind()
 	// Collect indices in binding order so only actual matches allocate Event storage.
-	matches := make([]int, 0, 64)
+	matches := make([]int, 0, 128)
 	for i := range m.bindings {
 		binding := &m.bindings[i]
 		if binding.EventKind != "" && kind != binding.EventKind ||

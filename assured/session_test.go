@@ -280,7 +280,7 @@ func exactSource(rumble bool) *testkit.FakeSource {
 }
 
 func validConfig(
-	t *testing.T,
+	t testing.TB,
 	store assured.EvidenceStore,
 	anchor audit.Anchor,
 	actuator safety.Actuator,
