@@ -22,7 +22,7 @@ func main() {
 		log.Fatal(err)
 	}
 }
-func run(path string) error {
+func run(path string) (result error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -52,16 +52,16 @@ func run(path string) error {
 	if selected.ID == "" {
 		return fmt.Errorf("no connected controller matches this mapping")
 	}
-	controller, err := provider.Open(ctx, selected.ID)
+	controller, err := provider.Open(ctx, selected.ID, teleop.WithDeferredStart())
 	if err != nil {
 		return err
 	}
-	defer controller.Close()
+	defer func() { result = errors.Join(result, controller.Close()) }()
 	events, err := controller.Subscribe(teleop.SubscriptionOptions{Delivery: teleop.DeliveryLossless, Buffer: 1024})
 	if err != nil {
 		return err
 	}
-	defer events.Close()
+	defer func() { result = errors.Join(result, events.Close()) }()
 	for {
 		event, err := events.Next(ctx)
 		if errors.Is(err, context.Canceled) || errors.Is(err, teleop.ErrClosed) {
