@@ -253,7 +253,8 @@ func inspectLinuxFile(file *os.File) (linuxDevice, bool, error) {
 
 // Retain the inspected read handle unless force feedback is available. When
 // upgrading, re-inspect the writable handle and confirm the same attachment.
-// A failed upgrade keeps the original file and disables rumble.
+// If writable access is unavailable, keep input and disable rumble.
+// A replacement or conflicting inspection fails the open.
 func openLinuxInput(
 	path string,
 	inspect func(*os.File) (linuxDevice, bool, error),

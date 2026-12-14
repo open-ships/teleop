@@ -64,15 +64,24 @@ canonical observations. Pass those observations to `testkit.NewReplaySource`
 to exercise code against canonical input without controller hardware. Use
 `audit.Events` when exact forensic playback is required: it decodes the
 recorded canonical, gesture, action, command, clock, and lifecycle events
-directly. Re-running processors from `Observations` is a new derivation and is
-not a substitute for the recorded derived-event stream.
+directly. Re-running processors from `Observations` creates a new derivation.
+
+`Observations` skips the synthetic disconnect reset because the controller
+generates one at replay EOF. An in-session synthetic reset (for example after
+invalid input) stops extraction before that reset. Check the returned error
+even when observations are present. A `*audit.ReplayFaultError` describes
+faults including an unexpected disconnect, a trailing gap, or a reset that
+would otherwise look like physical input.
 
 Input alone is not a record of what the application commanded. At the actuator
 decision boundary call `controller.RecordCommand` with an application-defined
 name, JSON-serializable payload, authorization result, and the already
 published event IDs that caused it. A command queue overflow means that command
 was not admitted to the audit pipeline and must be handled as an application
-safety fault.
+safety fault. Check `Controller.Close` as well. During shutdown a full sink can
+miss a terminal event while healthy subscribers still see it. The error includes
+the zero-based sink index and event ID. Subscriber loss during initial replay
+also counts toward subscription statistics and delivery-gap evidence.
 
 `RecordCommand` reports bounded queue admission, not durability. The concrete
 `*teleop.Controller.RecordCommandSync` waits for every sink callback and all
@@ -403,11 +412,20 @@ not a later suffix. A valid footer establishes orderly producer finalization,
 not physical safety or events omitted before admission.
 
 `-events` spools owner-only temporary output and releases the timeline only
-after the complete requested verification succeeds. `-partial` allows a missing
-footer for incident inspection, but unsigned tails and corruption remain errors
-with nonzero exit status. A partial inspection is not a completeness claim.
-`-max-bytes` bounds accepted evidence size (default 1 GiB). Keep the original
-incident file immutable and preserve acquisition hashes/custody separately.
+after all requested checks succeed. `-partial` permits a missing footer after
+a verified signed prefix. A torn final record, unsigned suffix or corruption
+still causes a nonzero exit and withholds the timeline. Partial inspection
+establishes only the covered prefix.
+
+`-max-bytes` defaults to 1 GiB of evidence. The separate `-max-witness-bytes`
+limit defaults to 16 MiB of retained checkpoint JSON Lines. Supply a positive
+limit and a regular file with at most 1 MiB per line. Use the exact checkpoint
+field names and one JSON object per line. Keep original incident files immutable
+and preserve acquisition hashes and custody information separately.
+
+For the same torn-tail behavior in Go, set `audit.VerifyOptions.RejectTornTail`.
+The default still permits prefix recovery in partial mode. Check the verification
+result and the error before relying on a recovered prefix.
 
 Library callers use `audit.VerifyOptions.Witnesses` and `RequireWitness`; the
 public key must still come from outside the log. Streaming consumers can receive

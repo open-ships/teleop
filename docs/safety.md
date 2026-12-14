@@ -59,8 +59,18 @@ challenge, and both inherit OS disconnect-detection latency.
 
 The strict profile measures `TransportTimeout` from the last independent
 check. A probe just before session creation retains its actual age.
-Custom strict sources must populate the independent fields on `StateMeta`
-and set `TransportSilenceVerifiable` only for a completed check. The combined
+Custom `TransportHealthSource` implementations must advance `Sequence` for
+each completed check, supply a nonzero `CheckedAt` in the controller's clock
+domain and report `Connected` and `SilenceVerifiable` accurately. A repeated
+sequence cannot refresh the sample. A new sequence with a future or regressing
+timestamp fails the controller. Assured checks the age before binding and
+again after obtaining its startup witness.
+
+Custom low-level `AuthoritySource` implementations that construct `StateMeta`
+directly must set `IndependentCheckSequence` and `LastIndependentCheckMonotonic`
+in the session clock domain. A pre-session timestamp can be negative.
+`StateMeta.IndependentTransportAge` checks that the sample is usable. Also
+check `Connected` and the configured timeout. The combined
 `TransportCheckSequence` and `LastTransportCheckMonotonic` fields remain
 available for diagnostics and include ordinary observations.
 
@@ -331,8 +341,12 @@ canonical observation EventID identified by `Decision.InputSequence` and the
 bound controller session. It preserves and deduplicates caller-provided
 `ApplyRequest.Causes`; use those for additional action, mapping, or supervisor
 events from which the intent was derived, as `mappedActionEventID` illustrates
-above. Assured recording rejects unpublished, future, or cross-session causes
-rather than recording a plausible but false causal chain.
+above. The owning controller validates application causes against its published
+prefix. An unpublished, future or cross-session cause inhibits the request.
+The rejection retains the supplied IDs as `RejectedCauses` for diagnosis.
+Only established causes parent the subsequent fallback. A missing actuator
+record remains visible through `Authority.EvidenceError`, the session's
+`EvidenceStatus().Err` and `Close`, even if later writes succeed.
 
 Use `Session.Disarm`, `Session.EmergencyStop`, and `Session.Reset` for lifecycle
 changes. Disarm, Emergency Stop, and Close revoke authority before waiting for
@@ -362,6 +376,14 @@ or `assured.OpenSource`; they validate and own the composition. If Assured
 Session readiness rejects a sampled audit backend, unverifiable transport,
 missing witness, or non-durable evidence store, do not silently downgrade a
 hazardous operation to the split Guard/actuator path.
+
+For a low-level `AuthorityConfig.Now` override, policy timestamps, wire leases
+and receiver acknowledgements must use that clock's epoch. Context deadlines
+use the host clock. Authority translates the remaining duration and caps it at
+the grant expiry. The acknowledged predecessor must still be live at the last
+preflight, including elapsed host time spent inside callbacks. A new lease can
+extend beyond its predecessor once the transition is authorized. Assured
+Sessions own their clock configuration.
 
 ## Fail-closed reasons
 
@@ -416,6 +438,20 @@ canonical state). A newer observation revokes the old intent even when both
 snapshots would independently permit output. The same change cancels a live
 operation already waiting on its actuator receipt, allowing a higher-sequence
 safe fallback promptly.
+
+`ErrIntentSuperseded` denotes ordinary newer input detected before a live
+send. The exception to re-arming requires a recorded unsent intent and an
+acknowledged, evidenced safe fallback. Check the complete result and error.
+An adapter can return wrapped errors. Their identity alone cannot preserve
+the arm state. If authority changes after sending, including during the
+acknowledgement commit, re-arm before requesting live output again.
+
+A policy, evidence or actuator callback failure has a stable diagnostic on the
+recovery path. The returned error retains its cause for `errors.Is` and
+`errors.As`. A custom JSON encoder runs in the caller and must bound its own
+work. During shutdown the session cancels admitted rumble operations and
+waits for the outcome before closing the controller and finalizing the log.
+Output implementations must honor cancellation.
 
 If the decision inhibits, the selected command in step 2 is the Engineered Safe
 State. If evidence fails before requested actuation, an actuator outcome is

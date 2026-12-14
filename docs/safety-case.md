@@ -64,9 +64,8 @@ That claim depends on deployment evidence outside this repository:
 
 ### SDK regression checks
 
-These tests retain executable evidence for the input, lifecycle, and replay
-contracts affected by the September 2026 SDK review. Run them with `go test
--race ./...`.
+Run `go test -race ./...` to check these input, lifecycle, delivery and
+replay contracts. Linux also runs the retained-device fixtures.
 
 | Contract | Related requirements | Regression evidence |
 | --- | --- | --- |
@@ -76,6 +75,13 @@ contracts affected by the September 2026 SDK review. Run them with `go test
 | Finite replay preserves ordered observations and gaps beyond ingest capacity, including synchronous recording; cancellation unblocks ingestion. | SR-06 | [replay_backpressure_test.go](../replay_backpressure_test.go) |
 | Live ingestion still fails on overflow; Assured attestation rejects replay backpressure before and after sealing. | SR-03, SR-09 | [ingest_overflow_test.go](../ingest_overflow_test.go), [pipeline_attestation_test.go](../pipeline_attestation_test.go) |
 | Replay and fake inputs own extension buttons, native bytes/fields, and gap metadata independently of callers and other readers. | SR-06 | [testkit/ownership_test.go](../testkit/ownership_test.go) |
+| Observations cannot refresh an independent check, including during startup witnessing. | SR-03 | [assured/transport_test.go](../assured/transport_test.go) |
+| Predecessor expiry, post-send revocation and broken adapter diagnostics cannot preserve live authority. | SR-04, SR-05, SR-11 | [safety/transaction_test.go](../safety/transaction_test.go) |
+| Unpublished causes do not hide fallback. The configured safe payload survives signing, evidence and transmission. | SR-05, SR-06 | [assured/fallback_test.go](../assured/fallback_test.go) |
+| Terminal queue failures and initial replay loss remain observable. | SR-06, SR-09 | [delivery_test.go](../delivery_test.go) |
+| Pending releases precede hold timers. Synthetic resets retain their provenance through gesture processing and replay. | SR-01, SR-06 | [input_timeline_test.go](../input_timeline_test.go), [audit/replay_source_test.go](../audit/replay_source_test.go) |
+| Signed evidence round-trips and witness progress stays consistent under contention. Partial CLI verification rejects a torn final record. | SR-07, SR-08, SR-09 | [audit/admission_test.go](../audit/admission_test.go), [audit/status_test.go](../audit/status_test.go), [cmd/teleop-verify/tail_test.go](../cmd/teleop-verify/tail_test.go) |
+| Linux rejects a changed attachment and retains read-only input when write access is denied. | SR-03 | [xbox/open_linux_test.go](../xbox/open_linux_test.go) |
 
 ## Hazard log
 
